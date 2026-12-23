@@ -106,13 +106,17 @@ def get_channel_logo(sgtid):
     return None
 
 def export_channels(api, hls):
-    uuid_f = '5234b234-647a-47b9-8441-b21ed321140'
     channel_list = []
     channel_not_found = []
+    channel_not_entitled = 0
     asset = api.get_asset().json()
 
     for counter, channel in enumerate(asset, start=1):
         try:
+            if channel.get('entitled') is False:
+                channel_not_entitled += 1
+                continue
+
             name = channel['name']
             sgtid = channel['sgtid']
             number = channel.get('number')
@@ -123,15 +127,25 @@ def export_channels(api, hls):
             epg_mapping_id = channel.get('epg_mapping_id')
             logo = get_channel_logo(sgtid)
 
-            if hls:
-                live = channel['url']['hlsAac']
-            else:
-                uuid = channel['alternate_id']['vectra_uuid']
-                live = api.get_channel(uuid).json()['url'].split('?')[0]
-                time.sleep(0.3)
+            live = (channel.get('url') or {}).get('hlsAac') if hls else None
+            if not live:
+                alternate_id = channel.get('alternate_id') or {}
+                if not isinstance(alternate_id, dict):
+                    alternate_id = {}
+                endpoint_id = (
+                    alternate_id.get('vectra_uuid')
+                    or alternate_id.get('dune_id')
+                )
+                if not endpoint_id:
+                    raise KeyError('missing HLS URL and channel endpoint ID')
 
-                if uuid == uuid_f and counter > 40:
-                    break
+                response = api.get_channel(endpoint_id)
+                response.raise_for_status()
+                live = response.json().get('url')
+                if not live:
+                    raise KeyError('channel response has no URL')
+                live = live.split('?')[0]
+                time.sleep(0.3)
 
             channel_list.append({
                 'name': name,
@@ -145,11 +159,18 @@ def export_channels(api, hls):
                 INFO,
                 const.CHANNEL_FOUND.format(name, live),
             )
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, AttributeError, requests.RequestException) as exc:
             channel_not_found.append(channel.get('name', '<unknown>'))
+            log(DEBUG, 'Channel lookup failed for {}: {}'.format(
+                channel.get('name', '<unknown>'), exc
+            ))
 
     for channel in channel_not_found:
         log(DEBUG, const.CHANNEL_NOT_FOUND.format(channel))
+
+    log(INFO, 'Exported {} channels; skipped {} not entitled and {} without stream data'.format(
+        len(channel_list), channel_not_entitled, len(channel_not_found)
+    ))
 
     save_json(channels_file, channel_list)
 

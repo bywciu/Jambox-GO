@@ -63,6 +63,8 @@ class PROXY:
             host=host,
             port=self.port,
             threaded=bool(threaded),
+            debug=bool(debug),
+            use_reloader=False,
         )
 
     def _refresh_token(self):
@@ -120,8 +122,10 @@ class PROXY:
 
     def _channel_epg_id(self, channel, index=None):
         epg_mapping_id = channel.get('epg_mapping_id')
-        if epg_mapping_id is not None and str(epg_mapping_id).strip():
-            return str(epg_mapping_id)
+        if epg_mapping_id is not None:
+            epg_mapping_id = str(epg_mapping_id).strip()
+            if epg_mapping_id and epg_mapping_id != '0':
+                return epg_mapping_id
 
         return 'jambox-{}'.format(self._channel_sgtid(channel))
 
@@ -362,21 +366,41 @@ class PROXY:
             '<tv generator-info-name="Jambox-GO">',
         ]
 
+        channel_groups = {}
         for index, channel in enumerate(self.channels):
             channel_id = self._channel_epg_id(channel, index)
-            name = self._channel_name(channel)
+            channel_groups.setdefault(channel_id, []).append((index, channel))
+
+        for channel_id, group in channel_groups.items():
             lines.extend([
                 '  <channel id="{}">'.format(self._xml_escape(channel_id)),
-                '    <display-name>{}</display-name>'.format(self._xml_escape(name)),
-                *([
-                    '    <icon src="{}" />'.format(
-                        self._xml_escape(channel['logo'])
+                *[
+                    '    <display-name>{}</display-name>'.format(
+                        self._xml_escape(name)
                     )
-                ] if channel.get('logo') else []),
-                '    <lcn>{}</lcn>'.format(self._channel_number(channel, index)),
+                    for name in dict.fromkeys(
+                        self._channel_name(channel)
+                        for _, channel in group
+                    )
+                ],
+                *[
+                    '    <icon src="{}" />'.format(self._xml_escape(logo))
+                    for logo in dict.fromkeys(
+                        channel.get('logo')
+                        for _, channel in group
+                        if channel.get('logo')
+                    )
+                ],
+                *[
+                    '    <lcn>{}</lcn>'.format(
+                        self._channel_number(channel, index)
+                    )
+                    for index, channel in group
+                ],
                 '  </channel>',
             ])
 
+        seen_programmes = set()
         for index, channel in enumerate(self.channels):
             sgtid = str(self._channel_sgtid(channel))
             channel_id = self._channel_epg_id(channel, index)
@@ -403,16 +427,15 @@ class PROXY:
                 key=lambda entry: entry['start'],
             )
 
-            seen = set()
             for entry in entries:
                 start = entry['start']
                 end = entry['end']
                 name = entry.get('name')
 
-                key = (start, end, name)
-                if key in seen:
+                key = (channel_id, start, end, name)
+                if key in seen_programmes:
                     continue
-                seen.add(key)
+                seen_programmes.add(key)
 
                 lines.append(
                     '  <programme channel="{}" start="{}" stop="{}">'.format(
