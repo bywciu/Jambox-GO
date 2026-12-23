@@ -13,6 +13,7 @@ from helpers import DEBUG, log
 
 class PROXY:
     EPG_CHUNK_SECONDS = 90 * 60
+    EPG_DAYS = 3
     EPG_CACHE_SECONDS = 600
 
     def __init__(
@@ -329,7 +330,9 @@ class PROXY:
             if not asset_ids:
                 return {}
 
-            chunk = self._first_epg_chunk()
+            window_start = int(now)
+            window_end = window_start + self.EPG_DAYS * 24 * 60 * 60
+            chunk = self._first_epg_chunk(window_start)
             programs = {str(asset_id): [] for asset_id in asset_ids}
             boundary = None
             seen_chunks = set()
@@ -345,13 +348,27 @@ class PROXY:
                 for asset_id, entries in (data.get('chunk') or {}).items():
                     if asset_id not in programs:
                         continue
-                    programs[asset_id].extend(entries or [])
+                    for entry in entries or []:
+                        try:
+                            start = int(entry.get('start'))
+                            end = int(entry.get('end'))
+                        except (AttributeError, TypeError, ValueError):
+                            continue
+
+                        if end > window_start and start < window_end:
+                            if end > window_end:
+                                entry = dict(entry)
+                                entry['end'] = window_end
+                            programs[asset_id].append(entry)
 
                 next_chunk = data.get('end')
                 if not isinstance(next_chunk, int) or next_chunk <= chunk:
                     break
 
                 chunk = next_chunk
+
+                if chunk >= window_end:
+                    break
 
                 if boundary is not None and chunk >= boundary:
                     break
