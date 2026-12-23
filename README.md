@@ -44,7 +44,7 @@ Przykładowe `data/config.json`:
 - `epg_days` — liczba dni EPG (od 1 do 7, domyślnie 7).
 - `channel_refresh_hours` — odstęp odświeżania listy kanałów w godzinach (od 1 do 168, domyślnie 24).
 
-Kanały TVP są dodawane po kanałach Jambox i otrzymują kolejne numery. EPG jest pobierane dla obu źródeł i udostępniane jako jeden XMLTV.
+Kanały TVP zaczynają się od numeru 1001 (TVP Info) i są dodawane do wspólnego EPG z kanałami Jambox. Numery TVP są zapisywane w `data/tvp_channel_numbers.json`, dzięki czemu nie zmieniają się przy zmianie kolejności katalogu TVP ani listy Jambox.
 
 ## Playlist i Plex / HDHomeRun
 

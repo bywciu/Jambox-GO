@@ -18,6 +18,7 @@ files = [
     DATA_DIR / 'cookie.json',
 ]
 channels_file = DATA_DIR / 'channels.list'
+tvp_channel_numbers_file = DATA_DIR / 'tvp_channel_numbers.json'
 
 CHANNEL_LOGO_URL = 'https://static.sgtsa.pl/channels/logos/{}.png'
 
@@ -53,6 +54,68 @@ def normalize_channel_refresh_hours(value):
     except (TypeError, ValueError, OverflowError):
         value = 24
     return max(1, min(168, value))
+
+def assign_tvp_channel_numbers(tvp_channels, jambox_channels):
+    try:
+        stored = load_json(tvp_channel_numbers_file)
+        if not isinstance(stored, dict):
+            stored = {}
+    except (OSError, ValueError, TypeError):
+        stored = {}
+
+    used = set()
+    for channel in jambox_channels:
+        try:
+            used.add(int(channel.get('number')))
+        except (AttributeError, TypeError, ValueError):
+            continue
+
+    BASE_TVP_NUMBER = 1001
+    current_ids = [str(channel.get('provider_id')) for channel in tvp_channels]
+    current_numbers = []
+    for channel_id in current_ids:
+        try:
+            current_numbers.append(int(stored.get(channel_id)))
+        except (TypeError, ValueError):
+            current_numbers.append(None)
+
+    valid_existing_map = (
+        all(number is not None and number >= BASE_TVP_NUMBER for number in current_numbers)
+        and len(set(current_numbers)) == len(current_numbers)
+        and not any(number in used for number in current_numbers)
+    )
+    if not valid_existing_map:
+        stored = {}
+
+    mapped_numbers = set()
+    for value in stored.values():
+        try:
+            mapped_numbers.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    next_number = max(
+        [BASE_TVP_NUMBER - 1, *used, *mapped_numbers]
+    ) + 1
+    assigned = set()
+
+    for offset, channel in enumerate(tvp_channels):
+        channel_id = str(channel.get('provider_id'))
+        try:
+            number = int(stored.get(channel_id))
+        except (TypeError, ValueError):
+            number = None
+        if number is None or number in used or number in assigned:
+            number = BASE_TVP_NUMBER + offset if not mapped_numbers else next_number
+            while number in used or number in assigned:
+                number += 1
+            next_number = max(next_number, number + 1)
+            stored[channel_id] = number
+        else:
+            stored[channel_id] = number
+        channel['number'] = number
+        assigned.add(number)
+
+    save_json(tvp_channel_numbers_file, stored)
 
 def set_debug(value):
     global debug
