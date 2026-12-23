@@ -310,14 +310,16 @@ class TVLineupServer:
         )
 
     def lineup(self):
-        lineup = [
-            {
+        lineup = []
+        for index, channel in enumerate(self.channels):
+            item = {
                 'GuideNumber': str(self._channel_number(channel, index)),
                 'GuideName': self._channel_name(channel),
                 'URL': '{}/auto/v{}'.format(self._base_url(), index + 1),
             }
-            for index, channel in enumerate(self.channels)
-        ]
+            if channel.get('video_quality') == 'HDTV':
+                item['HD'] = 1
+            lineup.append(item)
 
         return Response(
             json.dumps(lineup, ensure_ascii=False),
@@ -544,12 +546,13 @@ class TVLineupServer:
                     name,
                     self._strip_html(entry.get('description')),
                     channel.get('video_quality'),
+                    str(entry.get('programme_id') or ''),
                 ))
 
         # Keep programme records in a single chronological order across all
         # channels. Some guide importers associate records incorrectly when
         # each channel's full schedule is emitted as a separate block.
-        for start, channel_id, end, name, description, video_quality in sorted(ordered_programmes):
+        for start, channel_id, end, name, description, video_quality, programme_id in sorted(ordered_programmes):
             lines.append(
                 '  <programme channel="{}" start="{}" stop="{}">'.format(
                     self._xml_escape(channel_id),
@@ -560,6 +563,12 @@ class TVLineupServer:
             lines.append('    <title>{}</title>'.format(self._xml_escape(name)))
             if description:
                 lines.append('    <desc>{}</desc>'.format(self._xml_escape(description)))
+            if programme_id:
+                lines.append(
+                    '    <episode-num system="https://vod.tvp.pl/">{}</episode-num>'.format(
+                        self._xml_escape(programme_id)
+                    )
+                )
             if video_quality:
                 lines.extend([
                     '    <video>',

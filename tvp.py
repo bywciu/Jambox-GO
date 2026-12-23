@@ -116,6 +116,7 @@ class TVP:
                 except (KeyError, TypeError, ValueError):
                     continue
                 result[channel_id].append({
+                    'programme_id': str(item.get('id')) if item.get('id') is not None else None,
                     'start': int(start_time),
                     'end': int(end_time),
                     'name': item.get('title') or '',
