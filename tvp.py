@@ -1,0 +1,120 @@
+"""Public TVP VOD live channel, stream and programme API."""
+
+from datetime import datetime, timedelta
+from urllib.parse import urljoin
+
+import requests
+
+
+class TVP:
+    API_URL = 'https://vod.tvp.pl/api'
+    HEADERS = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36',
+        'Referer': 'https://vod.tvp.pl/na-zywo',
+    }
+
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers.update(self.HEADERS)
+
+    def get_channels(self):
+        response = self.session.get(
+            self.API_URL + '/products/lives',
+            params={'platform': 'BROWSER', 'maxResults': 0},
+            timeout=30,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        items = payload.get('items', []) if isinstance(payload, dict) else payload
+        channels = []
+        for item in items:
+            if not item.get('visibleOnEpg') or item.get('loginRequired') or item.get('payable'):
+                continue
+            channel_id = item.get('id')
+            name = (item.get('title') or '').strip()
+            if not channel_id or not name:
+                continue
+            images = item.get('logoImages') or {}
+            candidates = images.get('16x9') or images.get('1x1') or []
+            logo = next((image.get('source') or image.get('url') for image in candidates if image.get('source') or image.get('url')), None)
+            channels.append({
+                'name': name,
+                'number': None,
+                'source': 'tvp',
+                'provider_id': str(channel_id),
+                'epg_id': 'tvp-{}'.format(channel_id),
+                'logo': logo,
+            })
+        return channels
+
+    def get_playlist(self, channel_id):
+        response = self.session.get(
+            '{}/products/{}/videos/playlist'.format(self.API_URL, channel_id),
+            params={'platform': 'BROWSER', 'videoType': 'LIVE'},
+            timeout=30,
+        )
+        response.raise_for_status()
+        sources = response.json().get('sources') or {}
+        hls = sources.get('HLS') or []
+        if not hls or not hls[0].get('src'):
+            raise ValueError('TVP did not return an HLS stream')
+        response = self.session.get(hls[0]['src'], timeout=20)
+        response.raise_for_status()
+        lines = response.text.splitlines()
+        # Pick the highest bandwidth variant and turn the master into a media playlist.
+        variants = []
+        for index, line in enumerate(lines[:-1]):
+            if line.startswith('#EXT-X-STREAM-INF:'):
+                attrs = line.partition('BANDWIDTH=')[2].partition(',')[0]
+                try:
+                    bandwidth = int(attrs)
+                except ValueError:
+                    bandwidth = 0
+                variants.append((bandwidth, urljoin(response.url, lines[index + 1].strip())))
+        if variants:
+            response = self.session.get(max(variants)[1], timeout=20)
+            response.raise_for_status()
+            lines = response.text.splitlines()
+        return '\n'.join(
+            line if not line and index == len(lines) - 1 else line
+            for index, line in enumerate(lines)
+        ) + '\n', response.url
+
+    def get_programmes(self, channel_ids, days=3):
+        if not channel_ids:
+            return {}
+        start = datetime.now().astimezone()
+        end = start + timedelta(days=days)
+        result = {str(channel_id): [] for channel_id in channel_ids}
+        cursor = start
+        while cursor < end:
+            till = min(cursor + timedelta(hours=5, minutes=50), end)
+            params = [
+                ('platform', 'BROWSER'),
+                ('since', cursor.strftime('%Y-%m-%dT%H:%M%z')),
+                ('till', till.strftime('%Y-%m-%dT%H:%M%z')),
+            ] + [('liveId[]', str(channel_id)) for channel_id in channel_ids]
+            response = self.session.get(
+                self.API_URL + '/products/lives/programmes',
+                params=params,
+                timeout=30,
+            )
+            response.raise_for_status()
+            for item in response.json():
+                live = item.get('live') or {}
+                channel_id = str(live.get('id', ''))
+                if channel_id not in result:
+                    continue
+                try:
+                    start_time = datetime.fromisoformat(item['since']).timestamp()
+                    end_time = datetime.fromisoformat(item['till']).timestamp()
+                except (KeyError, TypeError, ValueError):
+                    continue
+                result[channel_id].append({
+                    'start': int(start_time),
+                    'end': int(end_time),
+                    'name': item.get('title') or '',
+                    'description': item.get('description') or item.get('lead') or '',
+                })
+            cursor = till
+        return result

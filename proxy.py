@@ -11,7 +11,7 @@ from Crypto.Cipher import AES
 from flask import Flask, Response, abort, stream_with_context
 from helpers import DEBUG, log
 
-class PROXY:
+class TVLineupServer:
     EPG_CHUNK_SECONDS = 90 * 60
     EPG_DAYS = 3
     EPG_CACHE_SECONDS = 600
@@ -19,6 +19,7 @@ class PROXY:
     def __init__(
         self,
         jambox,
+        tvp,
         channels,
         host,
         public_host,
@@ -29,6 +30,7 @@ class PROXY:
         debug,
     ):
         self.jambox = jambox
+        self.tvp = tvp
         self.token = ''
         self.user = ''
         self.channels = sorted(
@@ -44,7 +46,7 @@ class PROXY:
         self.epg_cache_at = 0
         self.epg_lock = threading.Lock()
 
-        self.app = Flask('JAMBOX go! proxy')
+        self.app = Flask('TV Lineup Server')
 
         logging.getLogger('werkzeug').setLevel(
             logging.INFO if debug else logging.WARNING
@@ -106,7 +108,13 @@ class PROXY:
         return channel['url']
 
     def _channel_sgtid(self, channel):
-        return channel['sgtid']
+        return channel.get('sgtid')
+
+    @staticmethod
+    def _channel_key(channel):
+        if channel.get('source') == 'tvp':
+            return str(channel.get('provider_id'))
+        return str(channel.get('sgtid'))
 
     @staticmethod
     def _channel_sort_key(channel):
@@ -122,6 +130,8 @@ class PROXY:
             return index + 1
 
     def _channel_epg_id(self, channel, index=None):
+        if channel.get('source') == 'tvp':
+            return channel.get('epg_id') or 'tvp-{}'.format(channel.get('provider_id'))
         epg_mapping_id = channel.get('epg_mapping_id')
         if epg_mapping_id is not None:
             epg_mapping_id = str(epg_mapping_id).strip()
@@ -153,6 +163,20 @@ class PROXY:
         channel_name = self._channel_name(channel)
         channel_url = self._channel_url(channel)
         log(DEBUG, 'CHANNEL: {}'.format(channel_name))
+
+        if channel.get('source') == 'tvp':
+            try:
+                manifest, final_url = self.tvp.get_playlist(channel['provider_id'])
+                lines = manifest.splitlines()
+                for index, line in enumerate(lines):
+                    if line.startswith('#EXT-X-KEY:') and 'URI="' in line:
+                        prefix, uri = line.split('URI="', 1)
+                        uri, suffix = uri.split('"', 1)
+                        lines[index] = '{}URI="{}"{}'.format(prefix, urljoin(final_url, uri), suffix)
+                return '\n'.join(lines) + '\n', 200
+            except (requests.RequestException, ValueError, KeyError) as exc:
+                log(DEBUG, 'TVP playlist failed for {}: {}'.format(channel_name, exc))
+                return None, 502
 
         playlist_url = channel_url.replace(
             'playlist.m3u8',
@@ -235,10 +259,10 @@ class PROXY:
 
         return Response(
             json.dumps({
-                'FriendlyName': 'Jambox-GO',
-                'Manufacturer': 'Jambox-GO',
-                'ModelNumber': 'JAMBOX-GO',
-                'FirmwareName': 'Jambox-GO',
+                'FriendlyName': 'TV Lineup Server',
+                'Manufacturer': 'TV Lineup Server',
+                'ModelNumber': 'TV-LINEUP',
+                'FirmwareName': 'TV Lineup Server',
                 'FirmwareVersion': '1.0',
                 'DeviceID': '103B33B0',
                 'DeviceAuth': 'none',
@@ -276,8 +300,8 @@ class PROXY:
             json.dumps({
                 'ScanInProgress': 0,
                 'ScanPossible': 1,
-                'Source': 'Jambox-GO',
-                'SourceList': ['Jambox-GO'],
+                'Source': 'TV Lineup Server',
+                'SourceList': ['TV Lineup Server'],
             }),
             mimetype='application/json',
         )
@@ -290,12 +314,12 @@ class PROXY:
             '<specVersion><major>1</major><minor>0</minor></specVersion>'
             '<device>'
             '<deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>'
-            '<friendlyName>JAMBOX go!</friendlyName>'
-            '<manufacturer>bywciu</manufacturer>'
-            '<modelName>JAMBOX-GO</modelName>'
-            '<modelNumber>JAMBOX-GO</modelNumber>'
-            '<serialNumber>JAMBOXGO0001</serialNumber>'
-            '<UDN>uuid:JAMBOXGO0001</UDN>'
+            '<friendlyName>TV Lineup Server</friendlyName>'
+            '<manufacturer>TV Lineup Server</manufacturer>'
+            '<modelName>TV-LINEUP</modelName>'
+            '<modelNumber>TV-LINEUP</modelNumber>'
+            '<serialNumber>TVLINEUP0001</serialNumber>'
+            '<UDN>uuid:TVLINEUP0001</UDN>'
             '<presentationURL>{}</presentationURL>'
             '</device>'
             '</root>'
@@ -308,7 +332,7 @@ class PROXY:
         if timestamp is None:
             timestamp = int(time.time())
 
-        return timestamp - (timestamp % PROXY.EPG_CHUNK_SECONDS)
+        return timestamp - (timestamp % TVLineupServer.EPG_CHUNK_SECONDS)
 
     def _load_epg(self):
         now = time.time()
@@ -326,9 +350,11 @@ class PROXY:
                 for channel in self.channels
                 if self._channel_sgtid(channel) is not None
             ]
-
-            if not asset_ids:
-                return {}
+            tvp_ids = [
+                self._channel_key(channel)
+                for channel in self.channels
+                if channel.get('source') == 'tvp'
+            ]
 
             window_start = int(now)
             window_end = window_start + self.EPG_DAYS * 24 * 60 * 60
@@ -337,7 +363,7 @@ class PROXY:
             boundary = None
             seen_chunks = set()
 
-            while chunk not in seen_chunks:
+            while asset_ids and chunk not in seen_chunks:
                 seen_chunks.add(chunk)
                 response = self.jambox.get_epg_chunk(chunk, asset_ids)
                 response.raise_for_status()
@@ -373,6 +399,9 @@ class PROXY:
                 if boundary is not None and chunk >= boundary:
                     break
 
+            if tvp_ids:
+                for tvp_id, entries in self.tvp.get_programmes(tvp_ids, self.EPG_DAYS).items():
+                    programs[str(tvp_id)] = entries
             self.epg_cache = programs
             self.epg_cache_at = time.time()
             log(DEBUG, 'EPG loaded for {} channels'.format(len(programs)))
@@ -398,7 +427,7 @@ class PROXY:
         programs = self._load_epg()
         lines = [
             '<?xml version="1.0" encoding="UTF-8"?>',
-            '<tv generator-info-name="Jambox-GO">',
+            '<tv generator-info-name="TV Lineup Server">',
         ]
 
         channel_groups = {}
@@ -437,7 +466,7 @@ class PROXY:
 
         seen_programmes = set()
         for index, channel in enumerate(self.channels):
-            sgtid = str(self._channel_sgtid(channel))
+            sgtid = self._channel_key(channel)
             channel_id = self._channel_epg_id(channel, index)
 
             normalized_entries = []
@@ -515,6 +544,8 @@ class PROXY:
         return int(sequence).to_bytes(16, 'big')
 
     def _hls_segments(self, channel_id):
+        channel = self.channels[channel_id]
+        stream_session = self.tvp.session if channel.get('source') == 'tvp' else self.session
         seen = set()
         key_cache = {}
         media_sequence = 0
@@ -557,13 +588,13 @@ class PROXY:
                     continue
 
                 try:
-                    response = self.session.get(segment_url, timeout=15)
+                    response = stream_session.get(segment_url, timeout=15)
                     response.raise_for_status()
                     data = response.content
 
                     if segment_key_uri:
                         if segment_key_uri not in key_cache:
-                            key_response = self.session.get(segment_key_uri, timeout=15)
+                            key_response = stream_session.get(segment_key_uri, timeout=15)
                             key_response.raise_for_status()
                             key_cache[segment_key_uri] = key_response.content
 

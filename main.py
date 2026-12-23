@@ -1,7 +1,8 @@
 import helpers
 import const
 from api import API
-from proxy import PROXY
+from proxy import TVLineupServer
+from tvp import TVP
 
 def main():
     files_ready, credentials_ready = helpers.check_files()
@@ -22,6 +23,15 @@ def main():
         helpers.export_channels(jambox, config.get('hls', True))
 
     channels = helpers.load_json(helpers.channels_file)
+    tvp = TVP()
+    tvp_channels = tvp.get_channels()
+    start_number = max(
+        (int(channel.get('number', 0)) for channel in channels),
+        default=0,
+    ) + 1
+    for offset, channel in enumerate(tvp_channels):
+        channel['number'] = start_number + offset
+    channels.extend(tvp_channels)
 
     def channel_sort_key(item):
         index, channel = item
@@ -39,8 +49,9 @@ def main():
         )
     ]
 
-    PROXY(
+    TVLineupServer(
         jambox=jambox,
+        tvp=tvp,
         channels=channels,
         host='0.0.0.0',
         public_host=config['host'],

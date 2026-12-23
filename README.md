@@ -1,6 +1,6 @@
-# Jambox-GO
+# TV Lineup Server
 
-Proxy HLS dla Jambox GO z obsługą Plex/HDHomeRun oraz EPG.
+Serwer HDHomeRun i proxy HLS łączące kanały Jambox GO oraz bezpłatne kanały na żywo TVP VOD. Udostępnia wspólną playlistę M3U i EPG XMLTV dla Plex.
 
 ## Uruchomienie lokalne
 
@@ -14,7 +14,7 @@ Przy pierwszym uruchomieniu program utworzy w katalogu `data`:
 - `credentials.json`
 - `cookie.json`
 
-Uzupełnij dane logowania w `data/credentials.json` i uruchom program ponownie.
+Uzupełnij dane logowania Jambox w `data/credentials.json` i uruchom program ponownie. Kanały TVP VOD są pobierane z publicznego katalogu; pozycje wymagające logowania lub płatności są pomijane.
 
 ## Konfiguracja
 
@@ -39,6 +39,8 @@ Przykładowe `data/config.json`:
 - `threaded` — obsługa żądań w trybie wielowątkowym.
 - `hls` — użycie strumieni HLS.
 - `tuners` — liczba tunerów zgłaszana klientom HDHomeRun/Plex.
+
+Kanały TVP są dodawane po kanałach Jambox i otrzymują kolejne numery. EPG jest pobierane dla obu źródeł i udostępniane jako jeden XMLTV.
 
 ## Playlist i Plex / HDHomeRun
 
