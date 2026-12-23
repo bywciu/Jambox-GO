@@ -47,6 +47,7 @@ class TVP:
                 'source': 'tvp',
                 'provider_id': str(channel_id),
                 'epg_id': 'tvp-{}'.format(channel_id),
+                'video_quality': 'HDTV',
                 'logo': logo,
             })
         return channels

@@ -500,6 +500,7 @@ class TVLineupServer:
             ])
 
         seen_programmes = set()
+        ordered_programmes = []
         for index, channel in enumerate(self.channels):
             sgtid = self._channel_key(channel)
             channel_id = self._channel_epg_id(channel, index)
@@ -536,20 +537,36 @@ class TVLineupServer:
                     continue
                 seen_programmes.add(key)
 
-                lines.append(
-                    '  <programme channel="{}" start="{}" stop="{}">'.format(
-                        self._xml_escape(channel_id),
-                        self._xmltv_time(start),
-                        self._xmltv_time(end),
-                    )
+                ordered_programmes.append((
+                    start,
+                    channel_id,
+                    end,
+                    name,
+                    self._strip_html(entry.get('description')),
+                    channel.get('video_quality'),
+                ))
+
+        # Keep programme records in a single chronological order across all
+        # channels. Some guide importers associate records incorrectly when
+        # each channel's full schedule is emitted as a separate block.
+        for start, channel_id, end, name, description, video_quality in sorted(ordered_programmes):
+            lines.append(
+                '  <programme channel="{}" start="{}" stop="{}">'.format(
+                    self._xml_escape(channel_id),
+                    self._xmltv_time(start),
+                    self._xmltv_time(end),
                 )
-                lines.append('    <title>{}</title>'.format(self._xml_escape(name)))
-
-                description = self._strip_html(entry.get('description'))
-                if description:
-                    lines.append('    <desc>{}</desc>'.format(self._xml_escape(description)))
-
-                lines.append('  </programme>')
+            )
+            lines.append('    <title>{}</title>'.format(self._xml_escape(name)))
+            if description:
+                lines.append('    <desc>{}</desc>'.format(self._xml_escape(description)))
+            if video_quality:
+                lines.extend([
+                    '    <video>',
+                    '      <quality>{}</quality>'.format(self._xml_escape(video_quality)),
+                    '    </video>',
+                ])
+            lines.append('  </programme>')
 
         lines.append('</tv>')
 
