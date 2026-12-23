@@ -106,7 +106,7 @@ def get_channel_logo(sgtid):
     return None
 
 def export_channels(api, hls):
-    channel_list = []
+    channels_by_sgtid = {}
     channel_not_found = []
     channel_not_entitled = 0
     asset = api.get_asset().json()
@@ -147,14 +147,17 @@ def export_channels(api, hls):
                 live = live.split('?')[0]
                 time.sleep(0.3)
 
-            channel_list.append({
+            exported_channel = {
                 'name': name,
                 'url': live,
                 'sgtid': sgtid,
                 'epg_mapping_id': epg_mapping_id,
                 'number': number,
                 'logo': logo,
-            })
+            }
+            existing = channels_by_sgtid.get(sgtid)
+            if existing is None or number < existing['number']:
+                channels_by_sgtid[sgtid] = exported_channel
             log(
                 INFO,
                 const.CHANNEL_FOUND.format(name, live),
@@ -168,8 +171,12 @@ def export_channels(api, hls):
     for channel in channel_not_found:
         log(DEBUG, const.CHANNEL_NOT_FOUND.format(channel))
 
-    log(INFO, 'Exported {} channels; skipped {} not entitled and {} without stream data'.format(
-        len(channel_list), channel_not_entitled, len(channel_not_found)
+    channel_list = list(channels_by_sgtid.values())
+    log(INFO, 'Exported {} unique channels; skipped {} duplicate rows, {} not entitled and {} without stream data'.format(
+        len(channel_list),
+        len(asset) - channel_not_entitled - len(channel_not_found) - len(channel_list),
+        channel_not_entitled,
+        len(channel_not_found),
     ))
 
     save_json(channels_file, channel_list)
