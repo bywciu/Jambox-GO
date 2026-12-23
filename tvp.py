@@ -36,7 +36,11 @@ class TVP:
                 continue
             images = item.get('logoImages') or {}
             candidates = images.get('16x9') or images.get('1x1') or []
-            logo = next((image.get('source') or image.get('url') for image in candidates if image.get('source') or image.get('url')), None)
+            # `source` frequently points at a stale TVP image variant. The
+            # catalogue's `url` is the directly served thumbnail Plex can use.
+            logo = next((image.get('url') or image.get('source') for image in candidates if image.get('url') or image.get('source')), None)
+            if logo and logo.startswith('//'):
+                logo = 'https:' + logo
             channels.append({
                 'name': name,
                 'number': None,
