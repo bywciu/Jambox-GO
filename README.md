@@ -28,7 +28,8 @@ Przykładowe `data/config.json`:
     "quality": "high",
     "threaded": true,
     "hls": true,
-    "tuners": 4
+    "tuners": 4,
+    "epg_days": 7
 }
 ```
 
@@ -39,6 +40,7 @@ Przykładowe `data/config.json`:
 - `threaded` — obsługa żądań w trybie wielowątkowym.
 - `hls` — użycie strumieni HLS.
 - `tuners` — liczba tunerów zgłaszana klientom HDHomeRun/Plex.
+- `epg_days` — liczba dni EPG (od 1 do 7, domyślnie 7).
 
 Kanały TVP są dodawane po kanałach Jambox i otrzymują kolejne numery. EPG jest pobierane dla obu źródeł i udostępniane jako jeden XMLTV.
 

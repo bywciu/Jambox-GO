@@ -29,6 +29,7 @@ CONFIG = {
     'threaded': True,
     'hls': True,
     'tuners': 4,
+    'epg_days': 7,
 }
 
 CREDENTIALS = {
@@ -37,6 +38,13 @@ CREDENTIALS = {
 }
 
 debug = False
+
+def normalize_epg_days(value):
+    try:
+        value = int(value)
+    except (TypeError, ValueError, OverflowError):
+        value = 7
+    return max(1, min(7, value))
 
 def set_debug(value):
     global debug

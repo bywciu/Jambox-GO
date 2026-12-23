@@ -13,7 +13,7 @@ from helpers import DEBUG, log
 
 class TVLineupServer:
     EPG_CHUNK_SECONDS = 90 * 60
-    EPG_DAYS = 3
+    MAX_EPG_DAYS = 7
     EPG_CACHE_SECONDS = 600
 
     def __init__(
@@ -28,6 +28,7 @@ class TVLineupServer:
         threaded,
         cookie,
         debug,
+        epg_days=7,
     ):
         self.jambox = jambox
         self.tvp = tvp
@@ -41,6 +42,11 @@ class TVLineupServer:
         self.port = int(port)
         self.tuners = int(tuners)
         self.cookie = cookie
+        try:
+            self.epg_days = int(epg_days)
+        except (TypeError, ValueError, OverflowError):
+            self.epg_days = self.MAX_EPG_DAYS
+        self.epg_days = max(1, min(self.MAX_EPG_DAYS, self.epg_days))
         self.session = requests.Session()
         self.epg_cache = None
         self.epg_cache_at = 0
@@ -357,7 +363,7 @@ class TVLineupServer:
             ]
 
             window_start = int(now)
-            window_end = window_start + self.EPG_DAYS * 24 * 60 * 60
+            window_end = window_start + self.epg_days * 24 * 60 * 60
             chunk = self._first_epg_chunk(window_start)
             programs = {str(asset_id): [] for asset_id in asset_ids}
             boundary = None
@@ -400,7 +406,7 @@ class TVLineupServer:
                     break
 
             if tvp_ids:
-                for tvp_id, entries in self.tvp.get_programmes(tvp_ids, self.EPG_DAYS).items():
+                for tvp_id, entries in self.tvp.get_programmes(tvp_ids, self.epg_days).items():
                     programs[str(tvp_id)] = entries
             self.epg_cache = programs
             self.epg_cache_at = time.time()

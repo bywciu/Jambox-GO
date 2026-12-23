@@ -60,6 +60,9 @@ def main():
         threaded=config['threaded'],
         cookie=helpers.load_json(helpers.files[2]),
         debug=config['debug'],
+        epg_days=helpers.normalize_epg_days(
+            config.get('epg_days', helpers.CONFIG['epg_days'])
+        ),
     )
 
 
