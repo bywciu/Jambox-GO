@@ -19,35 +19,58 @@ def main():
 
     jambox = API(credentials, cookie)
 
-    if helpers.check_channels():
-        helpers.export_channels(jambox, config.get('hls', True))
-
-    channels = helpers.load_json(helpers.channels_file)
     tvp = TVP()
-    tvp_channels = tvp.get_channels()
-    start_number = max(
-        (int(channel.get('number', 0)) for channel in channels),
-        default=0,
-    ) + 1
-    for offset, channel in enumerate(tvp_channels):
-        channel['number'] = start_number + offset
-    channels.extend(tvp_channels)
 
-    def channel_sort_key(item):
-        index, channel = item
-        try:
-            number = int(channel.get('number'))
-        except (AttributeError, TypeError, ValueError):
-            return (1, index)
-        return (0, number, index)
+    def build_channels():
+        helpers.export_channels(jambox, config.get('hls', True))
+        channels = helpers.load_json(helpers.channels_file)
+        tvp_channels = tvp.get_channels()
+        numbers = []
+        for channel in channels:
+            try:
+                numbers.append(int(channel.get('number')))
+            except (AttributeError, TypeError, ValueError):
+                continue
+        start_number = max(numbers, default=0) + 1
+        for offset, channel in enumerate(tvp_channels):
+            channel['number'] = start_number + offset
+        channels.extend(tvp_channels)
 
-    channels = [
-        channel
-        for _, channel in sorted(
-            enumerate(channels),
-            key=channel_sort_key,
-        )
-    ]
+        def channel_sort_key(item):
+            index, channel = item
+            try:
+                number = int(channel.get('number'))
+            except (AttributeError, TypeError, ValueError):
+                return (1, index)
+            return (0, number, index)
+
+        return [
+            channel
+            for _, channel in sorted(
+                enumerate(channels),
+                key=channel_sort_key,
+            )
+        ]
+
+    if helpers.check_channels():
+        channels = build_channels()
+    else:
+        channels = helpers.load_json(helpers.channels_file)
+        tvp_channels = tvp.get_channels()
+        numbers = []
+        for channel in channels:
+            try:
+                numbers.append(int(channel.get('number', 0)))
+            except (AttributeError, TypeError, ValueError):
+                continue
+        start_number = max(numbers, default=0) + 1
+        for offset, channel in enumerate(tvp_channels):
+            channel['number'] = start_number + offset
+        channels.extend(tvp_channels)
+
+    refresh_hours = helpers.normalize_channel_refresh_hours(
+        config.get('channel_refresh_hours', helpers.CONFIG['channel_refresh_hours'])
+    )
 
     TVLineupServer(
         jambox=jambox,
@@ -63,6 +86,8 @@ def main():
         epg_days=helpers.normalize_epg_days(
             config.get('epg_days', helpers.CONFIG['epg_days'])
         ),
+        channel_refresh=build_channels,
+        channel_refresh_hours=refresh_hours,
     )
 
 

@@ -30,6 +30,7 @@ CONFIG = {
     'hls': True,
     'tuners': 4,
     'epg_days': 7,
+    'channel_refresh_hours': 24,
 }
 
 CREDENTIALS = {
@@ -45,6 +46,13 @@ def normalize_epg_days(value):
     except (TypeError, ValueError, OverflowError):
         value = 7
     return max(1, min(7, value))
+
+def normalize_channel_refresh_hours(value):
+    try:
+        value = int(value)
+    except (TypeError, ValueError, OverflowError):
+        value = 24
+    return max(1, min(168, value))
 
 def set_debug(value):
     global debug

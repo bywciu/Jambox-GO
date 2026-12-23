@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlencode, urljoin
 import requests
 from Crypto.Cipher import AES
 from flask import Flask, Response, abort, stream_with_context
-from helpers import DEBUG, log
+from helpers import DEBUG, INFO, log
 
 class TVLineupServer:
     EPG_CHUNK_SECONDS = 90 * 60
@@ -29,6 +29,8 @@ class TVLineupServer:
         cookie,
         debug,
         epg_days=7,
+        channel_refresh=None,
+        channel_refresh_hours=24,
     ):
         self.jambox = jambox
         self.tvp = tvp
@@ -47,6 +49,11 @@ class TVLineupServer:
         except (TypeError, ValueError, OverflowError):
             self.epg_days = self.MAX_EPG_DAYS
         self.epg_days = max(1, min(self.MAX_EPG_DAYS, self.epg_days))
+        self.channel_refresh = channel_refresh
+        try:
+            self.channel_refresh_seconds = max(1, min(168, int(channel_refresh_hours))) * 60 * 60
+        except (TypeError, ValueError, OverflowError):
+            self.channel_refresh_seconds = 24 * 60 * 60
         self.session = requests.Session()
         self.epg_cache = None
         self.epg_cache_at = 0
@@ -68,6 +75,13 @@ class TVLineupServer:
         self.app.route('/device.xml')(self.device_xml)
         self.app.route('/xmltv.xml')(self.xmltv)
 
+        if self.channel_refresh is not None:
+            threading.Thread(
+                target=self._channel_refresh_loop,
+                name='channel-list-refresh',
+                daemon=True,
+            ).start()
+
         self.app.run(
             host=host,
             port=self.port,
@@ -75,6 +89,21 @@ class TVLineupServer:
             debug=bool(debug),
             use_reloader=False,
         )
+
+    def _channel_refresh_loop(self):
+        while True:
+            time.sleep(self.channel_refresh_seconds)
+            try:
+                channels = self.channel_refresh()
+                if not channels:
+                    raise ValueError('refresh returned an empty channel list')
+                self.channels = sorted(channels, key=self._channel_sort_key)
+                with self.epg_lock:
+                    self.epg_cache = None
+                    self.epg_cache_at = 0
+                log(INFO, 'Channel list refreshed: {} channels'.format(len(self.channels)))
+            except Exception as exc:
+                log(INFO, 'Channel list refresh failed; keeping current lineup: {}'.format(exc))
 
     def _refresh_token(self):
         response = self.jambox.get_token()
