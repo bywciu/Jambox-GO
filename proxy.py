@@ -125,6 +125,24 @@ class PROXY:
         if epg_mapping_id is not None:
             epg_mapping_id = str(epg_mapping_id).strip()
             if epg_mapping_id and epg_mapping_id != '0':
+                sgtid = self._channel_sgtid(channel)
+                owners = []
+                for candidate_index, candidate in enumerate(self.channels):
+                    candidate_sgtid = self._channel_sgtid(candidate)
+                    candidate_epg_id = str(
+                        candidate.get('epg_mapping_id', '')
+                    ).strip()
+                    if candidate_epg_id == epg_mapping_id and candidate_sgtid is not None:
+                        owners.append((
+                            self._channel_number(candidate, candidate_index),
+                            candidate_index,
+                            str(candidate_sgtid),
+                        ))
+                owner_sgtids = {owner[2] for owner in owners}
+                if len(owner_sgtids) > 1:
+                    canonical_sgtid = min(owners)[2]
+                    if str(sgtid) != canonical_sgtid:
+                        return 'jambox-{}'.format(sgtid)
                 return epg_mapping_id
 
         return 'jambox-{}'.format(self._channel_sgtid(channel))
