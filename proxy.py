@@ -229,7 +229,13 @@ class TVLineupServer:
         )
 
         log(DEBUG, 'Request url: {}'.format(playlist_url))
-        response = self.req(url)
+        try:
+            response = self.req(url)
+        except requests.RequestException as exc:
+            log(DEBUG, 'Jambox playlist connection failed for {}: {}'.format(
+                channel_name, type(exc).__name__
+            ))
+            return None, 504
 
         if response.status_code == 403:
             url = '{}?{}'.format(
@@ -239,7 +245,13 @@ class TVLineupServer:
                     'hash': self.user,
                 }),
             )
-            response = self.req(url)
+            try:
+                response = self.req(url)
+            except requests.RequestException as exc:
+                log(DEBUG, 'Jambox playlist connection failed for {}: {}'.format(
+                    channel_name, type(exc).__name__
+                ))
+                return None, 504
 
         if response.status_code != 200:
             return None, response.status_code
@@ -606,7 +618,7 @@ class TVLineupServer:
             return bytes.fromhex(value)
         return int(sequence).to_bytes(16, 'big')
 
-    def _hls_segments(self, channel_id):
+    def _hls_segments(self, channel_id, initial_manifest=None):
         channel = self.channels[channel_id]
         stream_session = self.tvp.session if channel.get('source') == 'tvp' else self.session
         seen = set()
@@ -614,7 +626,11 @@ class TVLineupServer:
         media_sequence = 0
 
         while True:
-            manifest, status = self.get_channel_playlist(channel_id)
+            if initial_manifest is not None:
+                manifest, status = initial_manifest, 200
+                initial_manifest = None
+            else:
+                manifest, status = self.get_channel_playlist(channel_id)
             if manifest is None:
                 log(DEBUG, 'HLS manifest failed for channel {}: {}'.format(channel_id, status))
                 time.sleep(1)
@@ -687,8 +703,12 @@ class TVLineupServer:
         if channel_id < 0 or channel_id >= len(self.channels):
             abort(404)
 
+        manifest, status = self.get_channel_playlist(channel_id)
+        if manifest is None:
+            return Response('Channel playlist unavailable\n', status=status, mimetype='text/plain')
+
         return Response(
-            stream_with_context(self._hls_segments(channel_id)),
+            stream_with_context(self._hls_segments(channel_id, manifest)),
             mimetype='video/mpeg',
             headers={
                 'Cache-Control': 'no-cache',
