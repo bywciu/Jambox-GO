@@ -2,6 +2,8 @@ import html
 import json
 import logging
 import re
+import shutil
+import subprocess
 import threading
 import time
 from datetime import datetime, timezone
@@ -205,7 +207,7 @@ class TVLineupServer:
                 for index, line in enumerate(lines):
                     if line.strip() and not line.startswith('#'):
                         lines[index] = urljoin(final_url, line.strip())
-                    elif line.startswith('#EXT-X-KEY:') and 'URI="' in line:
+                    elif line.startswith(('#EXT-X-KEY:', '#EXT-X-MAP:')) and 'URI="' in line:
                         prefix, uri = line.split('URI="', 1)
                         uri, suffix = uri.split('"', 1)
                         lines[index] = '{}URI="{}"{}'.format(prefix, urljoin(final_url, uri), suffix)
@@ -623,6 +625,7 @@ class TVLineupServer:
         stream_session = self.tvp.session if channel.get('source') == 'tvp' else self.session
         seen = set()
         key_cache = {}
+        last_init = None
         media_sequence = 0
 
         while True:
@@ -639,6 +642,7 @@ class TVLineupServer:
             lines = manifest.splitlines()
             key_uri = None
             key_iv = None
+            init_uri = None
             sequence = media_sequence
             segment_urls = []
 
@@ -654,15 +658,17 @@ class TVLineupServer:
                     if method == 'AES-128':
                         key_uri = self._hls_attribute(line, 'URI')
                         key_iv = self._hls_attribute(line, 'IV')
+                elif line.startswith('#EXT-X-MAP:'):
+                    init_uri = self._hls_attribute(line, 'URI')
                 elif line and not line.startswith('#'):
-                    segment_urls.append((sequence, line, key_uri, key_iv))
+                    segment_urls.append((sequence, line, key_uri, key_iv, init_uri))
                     sequence += 1
 
             if not segment_urls:
                 time.sleep(0.5)
                 continue
 
-            for segment_sequence, segment_url, segment_key_uri, segment_iv in segment_urls:
+            for segment_sequence, segment_url, segment_key_uri, segment_iv, segment_init in segment_urls:
                 if segment_url in seen:
                     continue
 
@@ -687,6 +693,11 @@ class TVLineupServer:
                         if 0 < padding <= 16 and data.endswith(bytes([padding]) * padding):
                             data = data[:-padding]
 
+                    if segment_init and segment_init != last_init:
+                        init_response = stream_session.get(segment_init, timeout=15)
+                        init_response.raise_for_status()
+                        last_init = segment_init
+                        yield init_response.content
                     seen.add(segment_url)
                     yield data
                 except requests.RequestException as exc:
@@ -699,6 +710,53 @@ class TVLineupServer:
                 seen = set(list(seen)[-100:])
             time.sleep(0.2)
 
+    def _remux_mp4(self, chunks):
+        process = subprocess.Popen(
+            [
+                'ffmpeg', '-hide_banner', '-loglevel', 'error',
+                '-f', 'mov', '-i', 'pipe:0',
+                '-map', '0:v:0?', '-map', '0:a:0?', '-c', 'copy',
+                '-f', 'mpegts', '-muxdelay', '0', '-flush_packets', '1', 'pipe:1',
+            ],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        stopped = threading.Event()
+
+        def feed():
+            try:
+                for chunk in chunks:
+                    if stopped.is_set():
+                        break
+                    process.stdin.write(chunk)
+                    process.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+            finally:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+
+        threading.Thread(target=feed, daemon=True).start()
+        try:
+            while True:
+                data = process.stdout.read1(65536)
+                if not data:
+                    break
+                yield data
+        finally:
+            stopped.set()
+            if process.poll() is None:
+                process.terminate()
+            process.stdout.close()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            if process.returncode:
+                log(DEBUG, 'FFmpeg remux exited with code {}'.format(process.returncode))
+
     def channel(self, channel_id):
         if channel_id < 0 or channel_id >= len(self.channels):
             abort(404)
@@ -707,8 +765,16 @@ class TVLineupServer:
         if manifest is None:
             return Response('Channel playlist unavailable\n', status=status, mimetype='text/plain')
 
+        fragmented_mp4 = any(line.strip().startswith('#EXT-X-MAP:') for line in manifest.splitlines())
+        if fragmented_mp4 and not shutil.which('ffmpeg'):
+            return Response('FFmpeg is required for this stream\n', status=503, mimetype='text/plain')
+
+        chunks = self._hls_segments(channel_id, manifest)
+        if fragmented_mp4:
+            chunks = self._remux_mp4(chunks)
+
         return Response(
-            stream_with_context(self._hls_segments(channel_id, manifest)),
+            stream_with_context(chunks),
             mimetype='video/mpeg',
             headers={
                 'Cache-Control': 'no-cache',

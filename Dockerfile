@@ -2,6 +2,8 @@ FROM python:3.12-alpine
 
 WORKDIR /app
 
+RUN apk add --no-cache ffmpeg
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
