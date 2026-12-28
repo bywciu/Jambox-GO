@@ -4,6 +4,8 @@ import logging
 import re
 import shutil
 import subprocess
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import time
 from datetime import datetime, timezone
@@ -771,6 +773,85 @@ class TVLineupServer:
                 seen = set(list(seen)[-100:])
             time.sleep(0.2)
 
+    def _remux_tvp_hls(self, video_url, audio_tracks):
+        # A single HLS demuxer keeps the rendition timestamps on one timeline.
+        master = ['#EXTM3U', '#EXT-X-VERSION:6']
+        for index, track in enumerate(audio_tracks):
+            attrs = [
+                'TYPE=AUDIO', 'GROUP-ID="audio"',
+                'NAME="{}"'.format(track.get('NAME', str(index)).replace('"', '')),
+                'URI="{}"'.format(track['URI']),
+            ]
+            for key in ('LANGUAGE', 'CHARACTERISTICS'):
+                if track.get(key):
+                    attrs.append('{}="{}"'.format(key, track[key].replace('"', '')))
+            for key in ('DEFAULT', 'AUTOSELECT'):
+                if track.get(key) in ('YES', 'NO'):
+                    attrs.append(key + '=' + track[key])
+            master.append('#EXT-X-MEDIA:' + ','.join(attrs))
+        variant = '#EXT-X-STREAM-INF:BANDWIDTH=20000000'
+        if audio_tracks:
+            variant += ',AUDIO="audio"'
+        master.extend([variant, video_url])
+        body = ('\n'.join(master) + '\n').encode('utf-8')
+
+        class MasterHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path != '/master.m3u8':
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/vnd.apple.mpegurl')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), MasterHandler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            command = [
+                'ffmpeg', '-hide_banner', '-loglevel', 'error', '-copyts', '-start_at_zero',
+                '-user_agent', self.tvp.HEADERS['User-Agent'],
+                '-referer', self.tvp.HEADERS['Referer'],
+                '-i', 'http://127.0.0.1:{}/master.m3u8'.format(server.server_port),
+                '-map', '0:v:0', '-map', '0:a?', '-c', 'copy',
+                '-f', 'mpegts', '-muxdelay', '0', '-flush_packets', '1', 'pipe:1',
+            ]
+            process = None
+            errors = deque(maxlen=12)
+            try:
+                process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+                def read_errors():
+                    for line in process.stderr:
+                        message = line.decode('utf-8', errors='replace').strip()
+                        errors.append(re.sub(r'https?://\S+', '[URL]', message))
+
+                threading.Thread(target=read_errors, daemon=True).start()
+                while True:
+                    data = process.stdout.read1(65536)
+                    if not data:
+                        break
+                    yield data
+            finally:
+                if process is not None:
+                    if process.poll() is None:
+                        process.terminate()
+                    process.stdout.close()
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                    process.stderr.close()
+                    if process.returncode:
+                        log(DEBUG, 'TVP HLS remux exited with code {}: {}'.format(
+                            process.returncode, ' | '.join(errors)
+                        ))
+                server.shutdown()
+
     def _remux_mp4(self, chunks, audio_tracks=None, fragmented_mp4=True):
         audio_tracks = audio_tracks or []
         command = [
@@ -841,6 +922,21 @@ class TVLineupServer:
     def channel(self, channel_id):
         if channel_id < 0 or channel_id >= len(self.channels):
             abort(404)
+
+        channel = self.channels[channel_id]
+        if channel.get('source') == 'tvp':
+            if not shutil.which('ffmpeg'):
+                return Response('FFmpeg is required for TVP streams\n', status=503, mimetype='text/plain')
+            try:
+                _, video_url, audio_tracks, _ = self.tvp.get_playlist(channel['provider_id'])
+            except (requests.RequestException, ValueError, KeyError) as exc:
+                log(DEBUG, 'TVP playlist failed for {}: {}'.format(self._channel_name(channel), type(exc).__name__))
+                return Response('Channel playlist unavailable\n', status=502, mimetype='text/plain')
+            return Response(
+                stream_with_context(self._remux_tvp_hls(video_url, audio_tracks)),
+                mimetype='video/mpeg',
+                headers={'Cache-Control': 'no-cache', 'Connection': 'close'},
+            )
 
         manifest, status, audio_tracks, _ = self.get_channel_playlist(channel_id)
         if manifest is None:
