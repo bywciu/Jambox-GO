@@ -196,7 +196,6 @@ class TVLineupServer:
     def get_channel_playlist(self, channel_id):
         channel = self.channels[channel_id]
         channel_name = self._channel_name(channel)
-        channel_url = self._channel_url(channel)
         log(DEBUG, 'CHANNEL: {}'.format(channel_name))
 
         if channel.get('source') == 'tvp':
@@ -204,7 +203,9 @@ class TVLineupServer:
                 manifest, final_url = self.tvp.get_playlist(channel['provider_id'])
                 lines = manifest.splitlines()
                 for index, line in enumerate(lines):
-                    if line.startswith('#EXT-X-KEY:') and 'URI="' in line:
+                    if line.strip() and not line.startswith('#'):
+                        lines[index] = urljoin(final_url, line.strip())
+                    elif line.startswith('#EXT-X-KEY:') and 'URI="' in line:
                         prefix, uri = line.split('URI="', 1)
                         uri, suffix = uri.split('"', 1)
                         lines[index] = '{}URI="{}"{}'.format(prefix, urljoin(final_url, uri), suffix)
@@ -213,6 +214,7 @@ class TVLineupServer:
                 log(DEBUG, 'TVP playlist failed for {}: {}'.format(channel_name, exc))
                 return None, 502
 
+        channel_url = self._channel_url(channel)
         playlist_url = channel_url.replace(
             'playlist.m3u8',
             'high/playlist.m3u8',
