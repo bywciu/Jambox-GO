@@ -70,6 +70,8 @@ class TVLineupServer:
         self.app.route('/<int:channel_id>')(self.channel)
         self.app.route('/stream/<int:channel_id>')(self.channel)
         self.app.route('/auto/v<int:vchannel>')(self.auto_channel)
+        self.app.route('/tvp/hls/<int:vchannel>.m3u8')(self.tvp_hls_master)
+        self.app.route('/tvp/hls/<int:vchannel>/<string:kind>/<int:track_index>.m3u8')(self.tvp_hls_track)
         self.app.route('/playlist.m3u')(self.playlist)
         self.app.route('/discover.json')(self.discover)
         self.app.route('/lineup.json')(self.lineup)
@@ -202,7 +204,7 @@ class TVLineupServer:
 
         if channel.get('source') == 'tvp':
             try:
-                manifest, final_url = self.tvp.get_playlist(channel['provider_id'])
+                manifest, final_url, audio_tracks, subtitle_tracks = self.tvp.get_playlist(channel['provider_id'])
                 lines = manifest.splitlines()
                 for index, line in enumerate(lines):
                     if line.strip() and not line.startswith('#'):
@@ -211,10 +213,10 @@ class TVLineupServer:
                         prefix, uri = line.split('URI="', 1)
                         uri, suffix = uri.split('"', 1)
                         lines[index] = '{}URI="{}"{}'.format(prefix, urljoin(final_url, uri), suffix)
-                return '\n'.join(lines) + '\n', 200
+                return '\n'.join(lines) + '\n', 200, audio_tracks, subtitle_tracks
             except (requests.RequestException, ValueError, KeyError) as exc:
                 log(DEBUG, 'TVP playlist failed for {}: {}'.format(channel_name, exc))
-                return None, 502
+                return None, 502, [], []
 
         channel_url = self._channel_url(channel)
         playlist_url = channel_url.replace(
@@ -237,7 +239,7 @@ class TVLineupServer:
             log(DEBUG, 'Jambox playlist connection failed for {}: {}'.format(
                 channel_name, type(exc).__name__
             ))
-            return None, 504
+            return None, 504, [], []
 
         if response.status_code == 403:
             url = '{}?{}'.format(
@@ -253,10 +255,10 @@ class TVLineupServer:
                 log(DEBUG, 'Jambox playlist connection failed for {}: {}'.format(
                     channel_name, type(exc).__name__
                 ))
-                return None, 504
+                return None, 504, [], []
 
         if response.status_code != 200:
-            return None, response.status_code
+            return None, response.status_code, [], []
 
         lines = response.text.splitlines()
 
@@ -271,7 +273,7 @@ class TVLineupServer:
                     suffix,
                 )
 
-        return '\n'.join(lines) + '\n', 200
+        return '\n'.join(lines) + '\n', 200, [], []
 
     def _base_url(self):
         return 'http://{}:{}'.format(self.public_host, self.port)
@@ -347,6 +349,65 @@ class TVLineupServer:
             abort(404)
 
         return self.channel(vchannel - 1)
+
+    def _tvp_hls_info(self, vchannel):
+        if not 1 <= vchannel <= len(self.channels):
+            abort(404)
+        channel = self.channels[vchannel - 1]
+        if channel.get('source') != 'tvp':
+            abort(404)
+        try:
+            return self.tvp.get_playlist(channel['provider_id'])
+        except (requests.RequestException, ValueError, KeyError):
+            abort(502)
+
+    def tvp_hls_master(self, vchannel):
+        _, _, audio, subtitles = self._tvp_hls_info(vchannel)
+        lines = ['#EXTM3U', '#EXT-X-VERSION:6']
+        for kind, group, tracks in (('AUDIO', 'audio', audio), ('SUBTITLES', 'subs', subtitles)):
+            for index, track in enumerate(tracks):
+                attrs = [
+                    'TYPE=' + kind, 'GROUP-ID="' + group + '"',
+                    'NAME="' + track.get('NAME', str(index)).replace('"', '') + '"',
+                    'URI="/tvp/hls/{}/{}/{}.m3u8"'.format(vchannel, group, index),
+                ]
+                for key in ('LANGUAGE', 'CHARACTERISTICS'):
+                    if track.get(key):
+                        attrs.append('{}="{}"'.format(key, track[key].replace('"', '')))
+                for key in ('DEFAULT', 'AUTOSELECT', 'FORCED'):
+                    if track.get(key) in ('YES', 'NO'):
+                        attrs.append(key + '=' + track[key])
+                lines.append('#EXT-X-MEDIA:' + ','.join(attrs))
+        variant = '#EXT-X-STREAM-INF:BANDWIDTH=20000000'
+        if audio:
+            variant += ',AUDIO="audio"'
+        if subtitles:
+            variant += ',SUBTITLES="subs"'
+        lines.extend([variant, '/tvp/hls/{}/video/0.m3u8'.format(vchannel)])
+        return Response('\n'.join(lines) + '\n', mimetype='application/vnd.apple.mpegurl')
+
+    def tvp_hls_track(self, vchannel, kind, track_index):
+        manifest, final_url, audio, subtitles = self._tvp_hls_info(vchannel)
+        if kind == 'video' and track_index == 0:
+            base_url = final_url
+        else:
+            tracks = {'audio': audio, 'subs': subtitles}.get(kind, [])
+            if track_index >= len(tracks):
+                abort(404)
+            try:
+                response = self.tvp.session.get(tracks[track_index]['URI'], timeout=20)
+                response.raise_for_status()
+            except requests.RequestException:
+                abort(502)
+            manifest, base_url = response.text, response.url
+        lines = []
+        for line in manifest.splitlines():
+            if line and not line.startswith('#'):
+                line = urljoin(base_url, line.strip())
+            elif 'URI="' in line:
+                line = re.sub(r'URI="([^"]*)"', lambda m: 'URI="{}"'.format(urljoin(base_url, m.group(1))), line)
+            lines.append(line)
+        return Response('\n'.join(lines) + '\n', mimetype='application/vnd.apple.mpegurl')
 
     def lineup_status(self):
         return Response(
@@ -633,7 +694,7 @@ class TVLineupServer:
                 manifest, status = initial_manifest, 200
                 initial_manifest = None
             else:
-                manifest, status = self.get_channel_playlist(channel_id)
+                manifest, status, _, _ = self.get_channel_playlist(channel_id)
             if manifest is None:
                 log(DEBUG, 'HLS manifest failed for channel {}: {}'.format(channel_id, status))
                 time.sleep(1)
@@ -710,14 +771,34 @@ class TVLineupServer:
                 seen = set(list(seen)[-100:])
             time.sleep(0.2)
 
-    def _remux_mp4(self, chunks):
+    def _remux_mp4(self, chunks, audio_tracks=None, fragmented_mp4=True):
+        audio_tracks = audio_tracks or []
+        command = [
+            'ffmpeg', '-hide_banner', '-loglevel', 'error',
+            '-f', 'mov' if fragmented_mp4 else 'mpegts', '-i', 'pipe:0',
+        ]
+        for track in audio_tracks:
+            command.extend([
+                '-user_agent', self.tvp.HEADERS['User-Agent'],
+                '-referer', self.tvp.HEADERS['Referer'], '-i', track['URI'],
+            ])
+        command.extend(['-map', '0:v:0?'])
+        if audio_tracks:
+            for index, track in enumerate(audio_tracks):
+                command.extend(['-map', '{}:a:0'.format(index + 1)])
+                language = track.get('LANGUAGE', '').lower().split('-')[0]
+                language = {'pl': 'pol', 'en': 'eng', 'de': 'deu', 'fr': 'fra'}.get(language, language)
+                if len(language) == 3:
+                    command.extend(['-metadata:s:a:{}'.format(index), 'language=' + language])
+                disposition = 'default' if track.get('DEFAULT') == 'YES' else '0'
+                if 'describes-video' in track.get('CHARACTERISTICS', ''):
+                    disposition = 'visual_impaired' if disposition == '0' else 'default+visual_impaired'
+                command.extend(['-disposition:a:{}'.format(index), disposition])
+        else:
+            command.extend(['-map', '0:a?'])
+        command.extend(['-c', 'copy', '-f', 'mpegts', '-muxdelay', '0', '-flush_packets', '1', 'pipe:1'])
         process = subprocess.Popen(
-            [
-                'ffmpeg', '-hide_banner', '-loglevel', 'error',
-                '-f', 'mov', '-i', 'pipe:0',
-                '-map', '0:v:0?', '-map', '0:a:0?', '-c', 'copy',
-                '-f', 'mpegts', '-muxdelay', '0', '-flush_packets', '1', 'pipe:1',
-            ],
+            command,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         stopped = threading.Event()
@@ -761,17 +842,17 @@ class TVLineupServer:
         if channel_id < 0 or channel_id >= len(self.channels):
             abort(404)
 
-        manifest, status = self.get_channel_playlist(channel_id)
+        manifest, status, audio_tracks, _ = self.get_channel_playlist(channel_id)
         if manifest is None:
             return Response('Channel playlist unavailable\n', status=status, mimetype='text/plain')
 
         fragmented_mp4 = any(line.strip().startswith('#EXT-X-MAP:') for line in manifest.splitlines())
-        if fragmented_mp4 and not shutil.which('ffmpeg'):
+        if (fragmented_mp4 or audio_tracks) and not shutil.which('ffmpeg'):
             return Response('FFmpeg is required for this stream\n', status=503, mimetype='text/plain')
 
         chunks = self._hls_segments(channel_id, manifest)
-        if fragmented_mp4:
-            chunks = self._remux_mp4(chunks)
+        if fragmented_mp4 or audio_tracks:
+            chunks = self._remux_mp4(chunks, audio_tracks, fragmented_mp4)
 
         return Response(
             stream_with_context(chunks),

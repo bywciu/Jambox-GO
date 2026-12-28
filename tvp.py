@@ -1,6 +1,7 @@
 """Public TVP VOD live channel, stream and programme API."""
 
 from datetime import datetime, timedelta
+import re
 from urllib.parse import urljoin
 
 import requests
@@ -68,22 +69,43 @@ class TVP:
         lines = response.text.splitlines()
         # Pick the highest bandwidth variant and turn the master into a media playlist.
         variants = []
+        rendition_groups = {}
+        for line in lines:
+            if line.startswith('#EXT-X-MEDIA:'):
+                attrs = self._hls_attributes(line)
+                if attrs.get('TYPE') in ('AUDIO', 'SUBTITLES') and attrs.get('URI'):
+                    rendition_groups.setdefault((attrs.get('TYPE'), attrs.get('GROUP-ID')), []).append(attrs)
         for index, line in enumerate(lines[:-1]):
             if line.startswith('#EXT-X-STREAM-INF:'):
-                attrs = line.partition('BANDWIDTH=')[2].partition(',')[0]
+                attrs = self._hls_attributes(line)
                 try:
-                    bandwidth = int(attrs)
+                    bandwidth = int(attrs.get('BANDWIDTH', 0))
                 except ValueError:
                     bandwidth = 0
-                variants.append((bandwidth, urljoin(response.url, lines[index + 1].strip())))
+                variants.append((bandwidth, urljoin(response.url, lines[index + 1].strip()), attrs))
+        audio_tracks = []
+        subtitle_tracks = []
         if variants:
-            response = self.session.get(max(variants)[1], timeout=20)
+            _, video_url, variant = max(variants, key=lambda item: item[0])
+            def tracks(kind, group):
+                return [dict(item, URI=urljoin(response.url, item['URI']))
+                        for item in rendition_groups.get((kind, group), [])]
+            audio_tracks = tracks('AUDIO', variant.get('AUDIO'))
+            subtitle_tracks = tracks('SUBTITLES', variant.get('SUBTITLES'))
+            response = self.session.get(video_url, timeout=20)
             response.raise_for_status()
             lines = response.text.splitlines()
         return '\n'.join(
             line if not line and index == len(lines) - 1 else line
             for index, line in enumerate(lines)
-        ) + '\n', response.url
+        ) + '\n', response.url, audio_tracks, subtitle_tracks
+
+    @staticmethod
+    def _hls_attributes(line):
+        return {
+            key: value.strip('"')
+            for key, value in re.findall(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)', line)
+        }
 
     def get_programmes(self, channel_ids, days=3):
         if not channel_ids:
