@@ -816,9 +816,17 @@ class TVLineupServer:
                 '-user_agent', self.tvp.HEADERS['User-Agent'],
                 '-referer', self.tvp.HEADERS['Referer'],
                 '-i', 'http://127.0.0.1:{}/master.m3u8'.format(server.server_port),
-                '-map', '0:v:0', '-map', '0:a?', '-c', 'copy',
-                '-f', 'mpegts', '-muxdelay', '0', '-flush_packets', '1', 'pipe:1',
+                '-map', '0:v:0', '-map', '0:a?',
             ]
+            for index, track in enumerate(audio_tracks):
+                language = self._mpegts_language(track.get('LANGUAGE'))
+                if language:
+                    command.extend(['-metadata:s:a:{}'.format(index), 'language=' + language])
+                if 'describes-video' in track.get('CHARACTERISTICS', ''):
+                    command.extend(['-disposition:a:{}'.format(index), 'visual_impaired'])
+            command.extend([
+                '-c', 'copy', '-f', 'mpegts', '-muxdelay', '0', '-flush_packets', '1', 'pipe:1',
+            ])
             process = None
             errors = deque(maxlen=12)
             try:
@@ -851,6 +859,18 @@ class TVLineupServer:
                             process.returncode, ' | '.join(errors)
                         ))
                 server.shutdown()
+
+    @staticmethod
+    def _mpegts_language(language):
+        # MPEG-TS uses a three-letter ISO 639 language descriptor.
+        primary = (language or '').lower().split('-')[0]
+        codes = {
+            'pl': 'pol', 'en': 'eng', 'de': 'deu', 'fr': 'fra',
+            'uk': 'ukr', 'ru': 'rus', 'cs': 'ces', 'sk': 'slk',
+            'es': 'spa', 'it': 'ita', 'pt': 'por', 'be': 'bel',
+            'lt': 'lit', 'lv': 'lav',
+        }
+        return codes.get(primary, primary if len(primary) == 3 and primary.isalpha() else None)
 
     def _remux_mp4(self, chunks, audio_tracks=None, fragmented_mp4=True):
         audio_tracks = audio_tracks or []
