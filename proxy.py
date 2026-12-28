@@ -415,9 +415,9 @@ class TVLineupServer:
         return Response(
             json.dumps({
                 'ScanInProgress': 0,
-                'ScanPossible': 1,
-                'Source': 'TV Lineup Server',
-                'SourceList': ['TV Lineup Server'],
+                'ScanPossible': 0,
+                'Source': 'Cable',
+                'SourceList': ['Cable'],
             }),
             mimetype='application/json',
         )
@@ -773,7 +773,7 @@ class TVLineupServer:
                 seen = set(list(seen)[-100:])
             time.sleep(0.2)
 
-    def _remux_tvp_hls(self, video_url, audio_tracks):
+    def _remux_tvp_hls(self, video_url, audio_tracks, video_codec=None):
         # A single HLS demuxer keeps the rendition timestamps on one timeline.
         master = ['#EXTM3U', '#EXT-X-VERSION:6']
         for index, track in enumerate(audio_tracks):
@@ -824,8 +824,11 @@ class TVLineupServer:
                     command.extend(['-metadata:s:a:{}'.format(index), 'language=' + language])
                 if 'describes-video' in track.get('CHARACTERISTICS', ''):
                     command.extend(['-disposition:a:{}'.format(index), 'visual_impaired'])
+            if video_codec in ('h264', 'hevc'):
+                command.extend(['-bsf:v', '{}_mp4toannexb,dump_extra=freq=keyframe'.format(video_codec)])
             command.extend([
-                '-c', 'copy', '-f', 'mpegts', '-muxdelay', '0', '-flush_packets', '1', 'pipe:1',
+                '-c', 'copy', '-f', 'mpegts', '-mpegts_flags', '+resend_headers',
+                '-muxdelay', '0', '-flush_packets', '1', 'pipe:1',
             ])
             process = None
             errors = deque(maxlen=12)
@@ -948,12 +951,14 @@ class TVLineupServer:
             if not shutil.which('ffmpeg'):
                 return Response('FFmpeg is required for TVP streams\n', status=503, mimetype='text/plain')
             try:
-                _, video_url, audio_tracks, _ = self.tvp.get_playlist(channel['provider_id'])
+                _, video_url, audio_tracks, _, video_codec = self.tvp.get_playlist(
+                    channel['provider_id'], include_video_codec=True
+                )
             except (requests.RequestException, ValueError, KeyError) as exc:
                 log(DEBUG, 'TVP playlist failed for {}: {}'.format(self._channel_name(channel), type(exc).__name__))
                 return Response('Channel playlist unavailable\n', status=502, mimetype='text/plain')
             return Response(
-                stream_with_context(self._remux_tvp_hls(video_url, audio_tracks)),
+                stream_with_context(self._remux_tvp_hls(video_url, audio_tracks, video_codec)),
                 mimetype='video/mpeg',
                 headers={'Cache-Control': 'no-cache', 'Connection': 'close'},
             )

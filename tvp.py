@@ -53,7 +53,7 @@ class TVP:
             })
         return channels
 
-    def get_playlist(self, channel_id):
+    def get_playlist(self, channel_id, include_video_codec=False):
         response = self.session.get(
             '{}/products/{}/videos/playlist'.format(self.API_URL, channel_id),
             params={'platform': 'BROWSER', 'videoType': 'LIVE'},
@@ -85,8 +85,14 @@ class TVP:
                 variants.append((bandwidth, urljoin(response.url, lines[index + 1].strip()), attrs))
         audio_tracks = []
         subtitle_tracks = []
+        video_codec = None
         if variants:
             _, video_url, variant = max(variants, key=lambda item: item[0])
+            codecs = [codec.strip().lower() for codec in variant.get('CODECS', '').split(',')]
+            if any(codec.startswith(('avc1', 'avc3')) for codec in codecs):
+                video_codec = 'h264'
+            elif any(codec.startswith(('hvc1', 'hev1')) for codec in codecs):
+                video_codec = 'hevc'
             def tracks(kind, group):
                 return [dict(item, URI=urljoin(response.url, item['URI']))
                         for item in rendition_groups.get((kind, group), [])]
@@ -95,10 +101,11 @@ class TVP:
             response = self.session.get(video_url, timeout=20)
             response.raise_for_status()
             lines = response.text.splitlines()
-        return '\n'.join(
+        result = '\n'.join(
             line if not line and index == len(lines) - 1 else line
             for index, line in enumerate(lines)
         ) + '\n', response.url, audio_tracks, subtitle_tracks
+        return (*result, video_codec) if include_video_codec else result
 
     @staticmethod
     def _hls_attributes(line):
