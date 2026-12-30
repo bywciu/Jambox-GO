@@ -89,3 +89,12 @@ Przed aktualizacją wykonaj kopię katalogu `data`. Pierwszy start przypisuje ad
 Endpoint `/health` sprawdza dostępność serwera i listy kanałów. Przewodnik odświeża się co 10 minut w tle. Każdy dostawca ma własną kopię EPG na dysku. Przed pobraniem pierwszych danych `/xmltv.xml` zwraca HTTP 503. Po awarii dostawcy serwer wykorzystuje jego ostatnią dostępną ramówkę do czasu wygaśnięcia wpisów.
 
 Testy lokalne uruchom poleceniem `python -m unittest discover -s tests -v`.
+
+## Struktura projektu
+
+- `main.py` uruchamia aplikację, a `proxy.py` łączy moduły i rejestruje trasy HTTP.
+- `config.py` zawiera ustawienia domyślne i reguły sprawdzania wartości. Ustawienia użytkownika pozostają w `data/config.json`.
+- `providers/` zawiera klientów Jambox i TVP.
+- `services/` odpowiada za listę kanałów, stałe identyfikatory tunerów, pobieranie EPG i zapis danych na dysku.
+- `server/` generuje odpowiedzi HDHomeRun, playlisty i XMLTV.
+- `streaming/` obsługuje sesje odtwarzania, segmenty HLS i procesy FFmpeg.

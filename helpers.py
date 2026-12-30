@@ -1,11 +1,10 @@
-import tempfile
-import os
 import datetime
-import json
 import time
 from pathlib import Path
 import requests
 import const
+from config import CONFIG, CREDENTIALS, normalize_channel_refresh_hours, normalize_epg_days
+from services.cache import load_json, save_json
 
 DEBUG = 'debug'
 INFO = 'info'
@@ -24,38 +23,9 @@ tvp_channel_numbers_file = DATA_DIR / 'tvp_channel_numbers.json'
 
 CHANNEL_LOGO_URL = 'https://static.sgtsa.pl/channels/logos/{}.png'
 
-CONFIG = {
-    'host': '127.0.0.1',
-    'port': 9137,
-    'debug': False,
-    'quality': 'high',
-    'threaded': True,
-    'hls': True,
-    'tuners': 4,
-    'epg_days': 7,
-    'channel_refresh_hours': 24,
-}
-
-CREDENTIALS = {
-    'username': '',
-    'password': '',
-}
 
 debug = False
 
-def normalize_epg_days(value):
-    try:
-        value = int(value)
-    except (TypeError, ValueError, OverflowError):
-        value = 7
-    return max(1, min(7, value))
-
-def normalize_channel_refresh_hours(value):
-    try:
-        value = int(value)
-    except (TypeError, ValueError, OverflowError):
-        value = 24
-    return max(1, min(168, value))
 
 def assign_tvp_channel_numbers(tvp_channels, jambox_channels):
     try:
@@ -112,21 +82,6 @@ def log(level, message):
     if level in (ERROR, INFO) or debug:
         print(now.strftime('%Y-%m-%d %H:%M:%S'), '|   ', message)
 
-def load_json(file_path):
-    with open(file_path, 'r', encoding='utf-8') as file:
-        return json.load(file)
-
-def save_json(file_path, value):
-    file_path = Path(file_path)
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-
-    temp = tempfile.NamedTemporaryFile(dir=file_path.parent, mode='w', encoding='utf-8', delete=False)
-    try:
-        with temp:
-            json.dump(value, temp, ensure_ascii=False)
-        os.replace(temp.name, file_path)
-    finally:
-        Path(temp.name).unlink(missing_ok=True)
 
 def check_files():
     DATA_DIR.mkdir(parents=True, exist_ok=True)

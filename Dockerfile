@@ -12,6 +12,10 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY *.py ./
+COPY providers/ ./providers/
+COPY services/ ./services/
+COPY streaming/ ./streaming/
+COPY server/ ./server/
 
 RUN addgroup -g 1000 tv && adduser -D -u 1000 -G tv tv && mkdir -p /app/data && chown tv:tv /app/data
 USER tv

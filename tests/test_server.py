@@ -62,7 +62,7 @@ class ServerTests(unittest.TestCase):
         s = self.server
         s.tvp.get_playlist.return_value = ('', 'url', [], [], 'h264')
         s._remux_tvp_hls = Mock(return_value=iter([]))
-        with patch('proxy.shutil.which', return_value='ffmpeg'):
+        with patch('streaming.sessions.shutil.which', return_value='ffmpeg'):
             self.assertEqual(self.client.get('/auto/v3').status_code, 502)
 
     def test_guide_fallback(self):
@@ -86,7 +86,7 @@ class ServerTests(unittest.TestCase):
         s = self.server
         s.jambox.get_token.return_value = 'test'
         s.session.get.return_value.status_code = 404
-        with patch('proxy.time.sleep'):
+        with patch('streaming.hls.time.sleep'):
             self.assertEqual(s.get_channel_playlist(A)[1], 404)
         self.assertEqual(s.session.get.call_count, 3)
 
@@ -98,7 +98,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(helpers.load_json(path), [1])
 
     def test_stalled_stream(self):
-        with patch('proxy.time.monotonic', side_effect=[0, 46]):
+        with patch('streaming.hls.time.monotonic', side_effect=[0, 46]):
             self.assertEqual(list(self.server._hls_segments(A)), [])
 
     def test_provider_outage(self):
@@ -135,7 +135,7 @@ class ServerTests(unittest.TestCase):
         thread.start()
         try:
             base = 'http://127.0.0.1:' + str(server.effective_port)
-            with patch('proxy.shutil.which', return_value='ffmpeg'):
+            with patch('streaming.sessions.shutil.which', return_value='ffmpeg'):
                 response = requests.get(base + '/auto/v3', timeout=5)
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.content, b'video')
@@ -149,7 +149,7 @@ class ServerTests(unittest.TestCase):
         api.api_url = 'https://example.invalid/'
         api.auth = Mock()
         api.get_auth_headers = Mock()
-        with patch('api.requests.get') as get:
+        with patch('providers.jambox.requests.get') as get:
             get.return_value.json.return_value = {'error':'expired'}
             with self.assertRaises(ValueError):
                 api.get_token()
