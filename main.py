@@ -39,6 +39,7 @@ def main():
         cookie=helpers.load_json(helpers.files[2]),
         debug=config.get('debug', False),
         epg_days=config.get('epg_days', helpers.CONFIG['epg_days']),
+        epg_refresh_hours=config.get('epg_refresh_hours'),
         channel_refresh=build_channels,
         channel_refresh_hours=config.get('channel_refresh_hours', helpers.CONFIG['channel_refresh_hours']),
     ).serve()

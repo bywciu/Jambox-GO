@@ -6,6 +6,7 @@ from flask import Response, abort
 from helpers import DEBUG, log
 from streaming.ffmpeg import FFmpegRemux
 from streaming.hls import JamboxHLS
+from streaming.subtitles import with_subtitles
 
 
 class PlaybackSessions(JamboxHLS, FFmpegRemux):
@@ -18,13 +19,16 @@ class PlaybackSessions(JamboxHLS, FFmpegRemux):
             if not shutil.which('ffmpeg'):
                 return Response('FFmpeg is required for TVP streams\n', status=503, mimetype='text/plain')
             try:
-                _, video_url, audio_tracks, _, video_codec = self.tvp.get_playlist(
+                manifest, video_url, audio_tracks, subtitles, video_codec = self.tvp.get_playlist(
                     channel['provider_id'], include_video_codec=True
                 )
             except (requests.RequestException, ValueError, KeyError) as exc:
                 log(DEBUG, 'TVP playlist failed for {}: {}'.format(self._channel_name(channel), type(exc).__name__))
                 return Response('Channel playlist unavailable\n', status=502, mimetype='text/plain')
-            return self._stream_response(self._remux_tvp_hls(video_url, audio_tracks, video_codec))
+            chunks = self._remux_tvp_hls(video_url, audio_tracks, video_codec)
+            if subtitles:
+                chunks = with_subtitles(chunks, manifest, subtitles, self.tvp.HEADERS, self._mpegts_language)
+            return self._stream_response(chunks)
 
         manifest, status, _, _ = self.get_channel_playlist(channel)
         if manifest is None:

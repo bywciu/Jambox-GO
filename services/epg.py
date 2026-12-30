@@ -8,16 +8,20 @@ from helpers import INFO, log
 
 class GuideService:
     EPG_CHUNK_SECONDS = 90 * 60
-    EPG_CACHE_SECONDS = 600
 
     def _restore_guide(self):
         self.guide = None
         self.providers = {}
+        self.guide_due = {}
         for provider in ('jambox', 'tvp'):
             try:
-                cached = helpers.load_json(helpers.DATA_DIR / (provider + '-epg.json'))
+                path = helpers.DATA_DIR / (provider + '-epg.json')
+                cached = helpers.load_json(path)
                 if isinstance(cached, dict) and all(isinstance(v, list) for v in cached.values()):
                     self.providers[provider] = cached
+                    modified = path.stat().st_mtime
+                    if modified <= time.time() and any(cached.values()):
+                        self.guide_due[provider] = modified + self.epg_refresh_seconds
             except (OSError, ValueError):
                 pass
         self._render_cache()
@@ -33,12 +37,14 @@ class GuideService:
         while True:
             self.guide_event.clear()
             try:
-                self.refresh_guide()
+                delay = self.refresh_guide(only_due=True)
             except Exception as exc:
                 log(INFO, 'Guide refresh failed: {}'.format(type(exc).__name__))
-            self.guide_event.wait(self.EPG_CACHE_SECONDS if self.guide else 30)
+                delay = 30
+            self.guide_event.wait(delay)
 
-    def refresh_guide(self):
+    def refresh_guide(self, only_due=False):
+        active = []
         channels = self.channels
         with ThreadPoolExecutor(max_workers=2) as pool:
             jobs = {}
@@ -46,6 +52,10 @@ class GuideService:
                 ids = [self._channel_key(c) for c in channels
                        if self._identity(c).startswith(provider + ':')]
                 if not ids:
+                    continue
+                active.append(provider)
+                if (only_due and self.guide and self.guide_due.get(provider, 0) > time.time()
+                        and set(ids).issubset(self.providers.get(provider, {}))):
                     continue
                 if provider == 'tvp':
                     job = pool.submit(self.tvp.get_programmes, ids, self.epg_days)
@@ -61,13 +71,19 @@ class GuideService:
                         raise ValueError('Empty guide')
                     helpers.save_json(helpers.DATA_DIR / (provider + '-epg.json'), rows)
                     self.providers[provider] = rows
+                    self.guide_due[provider] = time.time() + self.epg_refresh_seconds
                 except Exception as exc:
+                    self.guide_due[provider] = time.time() + 30
                     log(INFO, '{} guide refresh failed: {}'.format(provider, type(exc).__name__))
 
                 if not cold_start:
                     self._render_cache()
-            if cold_start:
+            if cold_start or not jobs:
                 self._render_cache()
+
+        now = time.time()
+        next_refresh = min((self.guide_due[p] for p in active), default=now + 30)
+        return max(1, next_refresh - now)
 
     def _render_cache(self):
         now = int(time.time())

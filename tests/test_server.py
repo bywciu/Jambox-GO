@@ -159,3 +159,37 @@ class ServerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.server._publish([B])
         self.assertEqual(len(self.server.channels), 3)
+
+    def test_restart_uses_remaining_guide_lifetime(self):
+        import os
+        now = int(time.time())
+        row = dict(start=now, end=now+3600, name='Current')
+        for provider, ids in [('jambox', ['1','2']), ('tvp', ['1'])]:
+            path = helpers.DATA_DIR / (provider + '-epg.json')
+            helpers.save_json(path, {key:[row] for key in ids})
+            os.utime(path, (now-120, now-120))
+        restarted = self.make_server([A,B,T])
+        with patch('services.epg.time.time', return_value=now):
+            self.assertEqual(restarted.refresh_guide(only_due=True), 12*3600-120)
+        restarted.tvp.get_programmes.assert_not_called()
+        restarted.jambox.get_epg_chunk.assert_not_called()
+        restarted.guide_due['tvp'] = now-1
+        restarted.tvp.get_programmes.return_value = {'1':[row]}
+        restarted.refresh_guide(only_due=True)
+        restarted.tvp.get_programmes.assert_called_once()
+        restarted.jambox.get_epg_chunk.assert_not_called()
+
+    def test_custom_guide_interval(self):
+        import os
+        now = int(time.time())
+        path = helpers.DATA_DIR / 'tvp-epg.json'
+        rows = {'1': [dict(start=now, end=now+3600, name='Current')]}
+        helpers.save_json(path, rows)
+        os.utime(path, (now-120, now-120))
+        with patch('services.epg.time.time', return_value=now):
+            server = TVLineupServer(Mock(), Mock(), [T], 'localhost', 'localhost',
+                                    9137, 4, True, {}, False, epg_refresh_hours=3)
+            self.assertEqual(server.refresh_guide(only_due=True), 3*3600-120)
+            server.tvp.get_programmes.assert_not_called()
+            server.tvp.get_programmes.return_value = rows
+            self.assertEqual(server.refresh_guide(), 3*3600)

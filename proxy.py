@@ -6,6 +6,7 @@ import requests
 from flask import Flask
 
 import helpers
+from config import normalize_epg_refresh_hours
 from server.hdhomerun import HDHomeRunRoutes
 from server.playlist import PlaylistRoutes
 from server.xmltv import XMLTVRoutes
@@ -31,6 +32,7 @@ class TVLineupServer(ChannelRegistry, GuideService, PlaybackSessions,
         epg_days=7,
         channel_refresh=None,
         channel_refresh_hours=24,
+        epg_refresh_hours=None,
     ):
         self.jambox = jambox
         self.tvp = tvp
@@ -43,6 +45,7 @@ class TVLineupServer(ChannelRegistry, GuideService, PlaybackSessions,
         self.tuners = int(tuners)
         self.cookie = cookie
         self.epg_days = helpers.normalize_epg_days(epg_days)
+        self.epg_refresh_seconds = normalize_epg_refresh_hours(epg_refresh_hours) * 3600
         self.channel_refresh = channel_refresh
         self.channel_refresh_seconds = helpers.normalize_channel_refresh_hours(channel_refresh_hours) * 3600
         self.session = requests.Session()
