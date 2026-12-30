@@ -1,3 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import helpers
+from flask import request
 import html
 import json
 import logging
@@ -12,7 +16,7 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlencode, urljoin
 import requests
 from Crypto.Cipher import AES
-from flask import Flask, Response, abort, stream_with_context
+from flask import Flask, Response, abort
 from helpers import DEBUG, INFO, log
 
 class TVLineupServer:
@@ -40,10 +44,8 @@ class TVLineupServer:
         self.tvp = tvp
         self.token = ''
         self.user = ''
-        self.channels = sorted(
-            channels,
-            key=self._channel_sort_key,
-        )
+        self.auth_lock = threading.Lock()
+        self._publish(channels)
         self.public_host = public_host
         self.port = int(port)
         self.tuners = int(tuners)
@@ -59,10 +61,19 @@ class TVLineupServer:
         except (TypeError, ValueError, OverflowError):
             self.channel_refresh_seconds = 24 * 60 * 60
         self.session = requests.Session()
-        self.epg_cache = None
-        self.epg_cache_at = 0
-        self.epg_lock = threading.Lock()
-
+        self.guide_event = threading.Event()
+        self.guide = None
+        self.providers = {}
+        for provider in ('jambox', 'tvp'):
+            try:
+                cached = helpers.load_json(helpers.DATA_DIR / (provider + '-epg.json'))
+                if isinstance(cached, dict) and all(isinstance(v, list) for v in cached.values()):
+                    self.providers[provider] = cached
+            except (OSError, ValueError):
+                pass
+        self._render_cache()
+        self.host = host
+        self.workers = max(8, self.tuners + 4) if threaded else 4
         self.app = Flask('TV Lineup Server')
 
         logging.getLogger('werkzeug').setLevel(
@@ -81,20 +92,42 @@ class TVLineupServer:
         self.app.route('/device.xml')(self.device_xml)
         self.app.route('/xmltv.xml')(self.xmltv)
 
-        if self.channel_refresh is not None:
-            threading.Thread(
-                target=self._channel_refresh_loop,
-                name='channel-list-refresh',
-                daemon=True,
-            ).start()
+        self.app.route('/health')(lambda: ('ok', 200) if self.channels else ('empty', 503))
 
-        self.app.run(
-            host=host,
-            port=self.port,
-            threaded=bool(threaded),
-            debug=bool(debug),
-            use_reloader=False,
-        )
+    def serve(self):
+        from waitress import serve
+        threading.Thread(target=self._guide_loop, daemon=True).start()
+        if self.channel_refresh is not None:
+            threading.Thread(target=self._channel_refresh_loop, daemon=True).start()
+        serve(self.app, host=self.host, port=self.port, threads=self.workers,
+              expose_tracebacks=False)
+
+    def _publish(self, channels):
+        path = helpers.DATA_DIR / 'tuner_ids.json'
+        ids = helpers.load_json(path) if path.exists() else {}
+        if (not isinstance(ids, dict) or any(type(i) is not int or i < 1 for i in ids.values())
+                or len(set(ids.values())) != len(ids)):
+            raise ValueError('Invalid persistent tuner IDs')
+        lineup = {}
+        next_id = max(ids.values(), default=0) + 1
+        for channel in sorted(channels, key=self._channel_sort_key):
+            key = self._identity(channel)
+            if key not in ids:
+                ids[key] = next_id
+                next_id += 1
+            lineup[ids[key]] = dict(channel, tuner_id=ids[key])
+        if not lineup:
+            raise ValueError('Empty lineup')
+        helpers.save_json(path, ids)
+        self._lineup = lineup
+
+    @property
+    def channels(self):
+        return tuple(self._lineup.values())
+
+    def _identity(self, channel):
+        provider = 'tvp' if channel.get('source') == 'tvp' else 'jambox'
+        return provider + ':' + self._channel_key(channel)
 
     def _channel_refresh_loop(self):
         while True:
@@ -103,44 +136,20 @@ class TVLineupServer:
                 channels = self.channel_refresh()
                 if not channels:
                     raise ValueError('refresh returned an empty channel list')
-                self.channels = sorted(channels, key=self._channel_sort_key)
-                with self.epg_lock:
-                    self.epg_cache = None
-                    self.epg_cache_at = 0
+                self._publish(channels)
+                self.guide_event.set()
                 log(INFO, 'Channel list refreshed: {} channels'.format(len(self.channels)))
             except Exception as exc:
-                log(INFO, 'Channel list refresh failed; keeping current lineup: {}'.format(exc))
+                log(INFO, 'Channel list refresh failed; keeping current lineup: {}'.format(type(exc).__name__))
 
-    def _refresh_token(self):
-        response = self.jambox.get_token()
-        query = response.decode('utf-8').split('"')[3]
-
-        self.token = query.replace('\\', '')
-        self.user = self.cookie.get('id', '').strip('\\')
-
-        log(
-            DEBUG,
-            'New token: {} user: {}'.format(
-                self.token[:10] + '************',
-                self.user[:10] + '************',
-            ),
-        )
-
-    def req(self, url):
-        response = self.session.get(url, timeout=15)
-
-        if response.status_code == 404:
-            for retry in range(200):
-                time.sleep(0.005)
-                response = self.session.get(url, timeout=15)
-                if response.status_code == 200:
-                    log(DEBUG, '404 retries {}'.format(retry))
-                    break
-
-        if response.status_code == 403:
-            self._refresh_token()
-
-        return response
+    def _credentials(self, rejected=None):
+        with self.auth_lock:
+            if not self.token or self.token == rejected:
+                self.token = self.jambox.get_token()
+                self.user = self.cookie.get('id', '').strip(chr(92))
+            if not self.user:
+                raise ValueError('Missing Jambox user')
+            return self.token, self.user
 
     def _channel_name(self, channel):
         return channel['name']
@@ -170,7 +179,7 @@ class TVLineupServer:
         except (AttributeError, TypeError, ValueError):
             return index + 1
 
-    def _channel_epg_id(self, channel, index=None):
+    def _channel_epg_id(self, channel, index=None, channels=None):
         if channel.get('source') == 'tvp':
             return channel.get('epg_id') or 'tvp-{}'.format(channel.get('provider_id'))
         epg_mapping_id = channel.get('epg_mapping_id')
@@ -179,7 +188,7 @@ class TVLineupServer:
             if epg_mapping_id and epg_mapping_id != '0':
                 sgtid = self._channel_sgtid(channel)
                 owners = []
-                for candidate_index, candidate in enumerate(self.channels):
+                for candidate_index, candidate in enumerate(channels or self.channels):
                     candidate_sgtid = self._channel_sgtid(candidate)
                     candidate_epg_id = str(
                         candidate.get('epg_mapping_id', '')
@@ -199,83 +208,37 @@ class TVLineupServer:
 
         return 'jambox-{}'.format(self._channel_sgtid(channel))
 
-    def get_channel_playlist(self, channel_id):
-        channel = self.channels[channel_id]
-        channel_name = self._channel_name(channel)
-        log(DEBUG, 'CHANNEL: {}'.format(channel_name))
-
-        if channel.get('source') == 'tvp':
+    def get_channel_playlist(self, channel):
+        url = self._channel_url(channel).split('?')[0].replace('playlist.m3u8', 'high/playlist.m3u8', 1)
+        rejected = None
+        for attempt in range(3):
             try:
-                manifest, final_url, audio_tracks, subtitle_tracks = self.tvp.get_playlist(channel['provider_id'])
-                lines = manifest.splitlines()
-                for index, line in enumerate(lines):
-                    if line.strip() and not line.startswith('#'):
-                        lines[index] = urljoin(final_url, line.strip())
-                    elif line.startswith(('#EXT-X-KEY:', '#EXT-X-MAP:')) and 'URI="' in line:
-                        prefix, uri = line.split('URI="', 1)
-                        uri, suffix = uri.split('"', 1)
-                        lines[index] = '{}URI="{}"{}'.format(prefix, urljoin(final_url, uri), suffix)
-                return '\n'.join(lines) + '\n', 200, audio_tracks, subtitle_tracks
-            except (requests.RequestException, ValueError, KeyError) as exc:
-                log(DEBUG, 'TVP playlist failed for {}: {}'.format(channel_name, exc))
-                return None, 502, [], []
-
-        channel_url = self._channel_url(channel)
-        playlist_url = channel_url.replace(
-            'playlist.m3u8',
-            'high/playlist.m3u8',
-            1,
-        )
-        url = '{}?{}'.format(
-            playlist_url,
-            urlencode({
-                'token': self.token,
-                'hash': self.user,
-            }),
-        )
-
-        log(DEBUG, 'Request url: {}'.format(playlist_url))
-        try:
-            response = self.req(url)
-        except requests.RequestException as exc:
-            log(DEBUG, 'Jambox playlist connection failed for {}: {}'.format(
-                channel_name, type(exc).__name__
-            ))
-            return None, 504, [], []
-
-        if response.status_code == 403:
-            url = '{}?{}'.format(
-                playlist_url,
-                urlencode({
-                    'token': self.token,
-                    'hash': self.user,
-                }),
-            )
-            try:
-                response = self.req(url)
-            except requests.RequestException as exc:
-                log(DEBUG, 'Jambox playlist connection failed for {}: {}'.format(
-                    channel_name, type(exc).__name__
-                ))
-                return None, 504, [], []
-
-        if response.status_code != 200:
-            return None, response.status_code, [], []
-
-        lines = response.text.splitlines()
-
-        for index, line in enumerate(lines):
-            if line.startswith('#EXT-X-KEY:') and 'URI="' in line:
-                prefix, uri = line.split('URI="', 1)
-                uri, suffix = uri.split('"', 1)
-
-                lines[index] = '{}URI="{}"{}'.format(
-                    prefix,
-                    urljoin(response.url, uri),
-                    suffix,
-                )
-
-        return '\n'.join(lines) + '\n', 200, [], []
+                token, user = self._credentials(rejected)
+                signed = url + '?' + urlencode({'token': token, 'hash': user})
+                response = self.session.get(signed, timeout=(4, 10))
+                status = response.status_code
+                if status == 200:
+                    lines = response.text.splitlines()
+                    if not lines or not lines[0].startswith('#EXTM3U'):
+                        return None, 502, [], []
+                    for i, line in enumerate(lines):
+                        if line and not line.startswith('#'):
+                            lines[i] = urljoin(response.url, line.strip())
+                        elif line.startswith(('#EXT-X-KEY:', '#EXT-X-MAP:')):
+                            lines[i] = re.sub(r'URI="([^"]*)"', lambda m: 'URI="{}"'.format(
+                                urljoin(response.url, m.group(1))), line)
+                    return chr(10).join(lines), 200, [], []
+                if status in (401, 403) and rejected is None:
+                    rejected = token
+                    continue
+                if status not in (404, 429) and status < 500:
+                    break
+            except (requests.RequestException, ValueError) as exc:
+                status = 504 if isinstance(exc, requests.Timeout) else 502
+            if attempt < 2:
+                time.sleep(0.25 * 2 ** attempt)
+        log(INFO, 'Playlist failed for {} ({})'.format(channel['name'], status))
+        return None, status, [], []
 
     def _base_url(self):
         return 'http://{}:{}'.format(self.public_host, self.port)
@@ -302,7 +265,7 @@ class TVLineupServer:
                     name,
                 )
             )
-            lines.append('{}/{}'.format(self._base_url(), index))
+            lines.append('{}/{}'.format(self._base_url(), channel['tuner_id'] - 1))
 
         return Response(
             '\n'.join(lines) + '\n',
@@ -335,7 +298,7 @@ class TVLineupServer:
             item = {
                 'GuideNumber': str(self._channel_number(channel, index)),
                 'GuideName': self._channel_name(channel),
-                'URL': '{}/auto/v{}'.format(self._base_url(), index + 1),
+                'URL': '{}/auto/v{}'.format(self._base_url(), channel['tuner_id']),
             }
             if channel.get('video_quality') == 'HDTV':
                 item['HD'] = 1
@@ -347,15 +310,12 @@ class TVLineupServer:
         )
 
     def auto_channel(self, vchannel):
-        if vchannel < 1 or vchannel > len(self.channels):
-            abort(404)
-
         return self.channel(vchannel - 1)
 
     def _tvp_hls_info(self, vchannel):
-        if not 1 <= vchannel <= len(self.channels):
+        channel = self._lineup.get(vchannel)
+        if channel is None:
             abort(404)
-        channel = self.channels[vchannel - 1]
         if channel.get('source') != 'tvp':
             abort(404)
         try:
@@ -450,78 +410,111 @@ class TVLineupServer:
 
         return timestamp - (timestamp % TVLineupServer.EPG_CHUNK_SECONDS)
 
-    def _load_epg(self):
-        now = time.time()
+    def _guide_loop(self):
+        while True:
+            self.guide_event.clear()
+            try:
+                self.refresh_guide()
+            except Exception as exc:
+                log(INFO, 'Guide refresh failed: {}'.format(type(exc).__name__))
+            self.guide_event.wait(self.EPG_CACHE_SECONDS if self.guide else 30)
 
-        if self.epg_cache is not None and now - self.epg_cache_at < self.EPG_CACHE_SECONDS:
-            return self.epg_cache
+    def refresh_guide(self):
+        channels = self.channels
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = {}
+            for provider in ('jambox', 'tvp'):
+                ids = [self._channel_key(c) for c in channels
+                       if self._identity(c).startswith(provider + ':')]
+                if not ids:
+                    continue
+                if provider == 'tvp':
+                    job = pool.submit(self.tvp.get_programmes, ids, self.epg_days)
+                else:
+                    job = pool.submit(self._jambox_guide, ids)
+                jobs[job] = provider
+            cold_start = self.guide is None
+            for job in as_completed(jobs):
+                provider = jobs[job]
+                try:
+                    rows = job.result()
+                    if not any(rows.values()):
+                        raise ValueError('Empty guide')
+                    helpers.save_json(helpers.DATA_DIR / (provider + '-epg.json'), rows)
+                    self.providers[provider] = rows
+                except Exception as exc:
+                    log(INFO, '{} guide refresh failed: {}'.format(provider, type(exc).__name__))
 
-        with self.epg_lock:
-            now = time.time()
-            if self.epg_cache is not None and now - self.epg_cache_at < self.EPG_CACHE_SECONDS:
-                return self.epg_cache
+                if not cold_start:
+                    self._render_cache()
+            if cold_start:
+                self._render_cache()
 
-            asset_ids = [
-                self._channel_sgtid(channel)
-                for channel in self.channels
-                if self._channel_sgtid(channel) is not None
-            ]
-            tvp_ids = [
-                self._channel_key(channel)
-                for channel in self.channels
-                if channel.get('source') == 'tvp'
-            ]
-
-            window_start = int(now)
-            window_end = window_start + self.epg_days * 24 * 60 * 60
-            chunk = self._first_epg_chunk(window_start)
-            programs = {str(asset_id): [] for asset_id in asset_ids}
-            boundary = None
-            seen_chunks = set()
-
-            while asset_ids and chunk not in seen_chunks:
-                seen_chunks.add(chunk)
-                response = self.jambox.get_epg_chunk(chunk, asset_ids)
-                response.raise_for_status()
-                data = response.json()
-
-                boundary = data.get('boundary')
-
-                for asset_id, entries in (data.get('chunk') or {}).items():
-                    if asset_id not in programs:
+    def _render_cache(self):
+        now = int(time.time())
+        limit = now + self.epg_days * 86400
+        programs = {}
+        for provider, rows in self.providers.items():
+            for key, entries in rows.items():
+                valid = []
+                for item in entries:
+                    try:
+                        if int(item['end']) > now and int(item['start']) < limit and item.get('name'):
+                            valid.append(item)
+                    except (KeyError, TypeError, ValueError):
                         continue
-                    for entry in entries or []:
-                        try:
-                            start = int(entry.get('start'))
-                            end = int(entry.get('end'))
-                        except (AttributeError, TypeError, ValueError):
-                            continue
+                if valid:
+                    programs[provider + ':' + key] = valid
+        channels = self.channels
+        if not any(self._identity(c) in programs for c in channels):
+            self.guide = None
+            return
+        body = self._xml_bytes(programs, channels)
+        self.guide = body, hashlib.sha256(body).hexdigest()
 
-                        if end > window_start and start < window_end:
-                            if end > window_end:
-                                entry = dict(entry)
-                                entry['end'] = window_end
-                            programs[asset_id].append(entry)
+    def _jambox_guide(self, asset_ids):
+        now = time.time()
+        window_start = int(now)
+        window_end = window_start + self.epg_days * 24 * 60 * 60
+        chunk = self._first_epg_chunk(window_start)
+        programs = {str(asset_id): [] for asset_id in asset_ids}
+        boundary = None
+        seen_chunks = set()
 
-                next_chunk = data.get('end')
-                if not isinstance(next_chunk, int) or next_chunk <= chunk:
-                    break
+        while asset_ids and chunk not in seen_chunks:
+            seen_chunks.add(chunk)
+            response = self.jambox.get_epg_chunk(chunk, asset_ids)
+            response.raise_for_status()
+            data = response.json()
 
-                chunk = next_chunk
+            boundary = data.get('boundary')
 
-                if chunk >= window_end:
-                    break
+            for asset_id, entries in (data.get('chunk') or {}).items():
+                if asset_id not in programs:
+                    continue
+                for entry in entries or []:
+                    try:
+                        start = int(entry.get('start'))
+                        end = int(entry.get('end'))
+                    except (AttributeError, TypeError, ValueError):
+                        continue
 
-                if boundary is not None and chunk >= boundary:
-                    break
+                    if end > window_start and start < window_end:
+                        programs[asset_id].append(entry)
 
-            if tvp_ids:
-                for tvp_id, entries in self.tvp.get_programmes(tvp_ids, self.epg_days).items():
-                    programs[str(tvp_id)] = entries
-            self.epg_cache = programs
-            self.epg_cache_at = time.time()
-            log(DEBUG, 'EPG loaded for {} channels'.format(len(programs)))
-            return programs
+            next_chunk = data.get('end')
+            if not isinstance(next_chunk, int) or next_chunk <= chunk:
+                raise ValueError('Invalid guide cursor')
+
+            chunk = next_chunk
+
+            if chunk >= window_end:
+                break
+
+            if boundary is not None and chunk >= boundary:
+                break
+
+        return programs
 
     @staticmethod
     def _strip_html(value):
@@ -540,15 +533,23 @@ class TVLineupServer:
         return datetime.fromtimestamp(timestamp, timezone.utc).strftime('%Y%m%d%H%M%S +0000')
 
     def xmltv(self):
-        programs = self._load_epg()
+        snapshot = self.guide
+        if snapshot is None:
+            return Response('Guide initializing', status=503, headers={'Retry-After': '30'})
+        body, etag = snapshot
+        response = Response(body, mimetype='application/xml')
+        response.set_etag(etag)
+        return response.make_conditional(request)
+
+    def _xml_bytes(self, programs, channels):
         lines = [
             '<?xml version="1.0" encoding="UTF-8"?>',
             '<tv generator-info-name="TV Lineup Server">',
         ]
 
         channel_groups = {}
-        for index, channel in enumerate(self.channels):
-            channel_id = self._channel_epg_id(channel, index)
+        for index, channel in enumerate(channels):
+            channel_id = self._channel_epg_id(channel, index, channels)
             channel_groups.setdefault(channel_id, []).append((index, channel))
 
         for channel_id, group in channel_groups.items():
@@ -582,9 +583,9 @@ class TVLineupServer:
 
         seen_programmes = set()
         ordered_programmes = []
-        for index, channel in enumerate(self.channels):
-            sgtid = self._channel_key(channel)
-            channel_id = self._channel_epg_id(channel, index)
+        for index, channel in enumerate(channels):
+            sgtid = self._identity(channel)
+            channel_id = self._channel_epg_id(channel, index, channels)
 
             normalized_entries = []
             for entry in programs.get(sgtid, []):
@@ -658,10 +659,7 @@ class TVLineupServer:
 
         lines.append('</tv>')
 
-        return Response(
-            '\n'.join(lines) + '\n',
-            mimetype='application/xml',
-        )
+        return ('\n'.join(lines) + '\n').encode('utf-8')
 
     @staticmethod
     def _hls_attribute(line, name):
@@ -683,20 +681,24 @@ class TVLineupServer:
             return bytes.fromhex(value)
         return int(sequence).to_bytes(16, 'big')
 
-    def _hls_segments(self, channel_id, initial_manifest=None):
-        channel = self.channels[channel_id]
+    def _hls_segments(self, channel, initial_manifest=None):
+        channel_id = self._identity(channel)
+        last_data = time.monotonic()
         stream_session = self.tvp.session if channel.get('source') == 'tvp' else self.session
-        seen = set()
+        seen = deque(maxlen=200)
         key_cache = {}
         last_init = None
         media_sequence = 0
 
         while True:
+            if time.monotonic() - last_data > 45:
+                log(INFO, 'Stream stalled for {}'.format(channel_id))
+                return
             if initial_manifest is not None:
                 manifest, status = initial_manifest, 200
                 initial_manifest = None
             else:
-                manifest, status, _, _ = self.get_channel_playlist(channel_id)
+                manifest, status, _, _ = self.get_channel_playlist(channel)
             if manifest is None:
                 log(DEBUG, 'HLS manifest failed for channel {}: {}'.format(channel_id, status))
                 time.sleep(1)
@@ -718,7 +720,9 @@ class TVLineupServer:
                         sequence = media_sequence
                 elif line.startswith('#EXT-X-KEY:'):
                     method = self._hls_attribute(line, 'METHOD')
-                    if method == 'AES-128':
+                    if method == 'NONE':
+                        key_uri = key_iv = None
+                    elif method == 'AES-128':
                         key_uri = self._hls_attribute(line, 'URI')
                         key_iv = self._hls_attribute(line, 'IV')
                 elif line.startswith('#EXT-X-MAP:'):
@@ -732,6 +736,8 @@ class TVLineupServer:
                 continue
 
             for segment_sequence, segment_url, segment_key_uri, segment_iv, segment_init in segment_urls:
+                if time.monotonic() - last_data > 45:
+                    return
                 if segment_url in seen:
                     continue
 
@@ -739,6 +745,8 @@ class TVLineupServer:
                     response = stream_session.get(segment_url, timeout=15)
                     response.raise_for_status()
                     data = response.content
+                    if not data:
+                        continue
 
                     if segment_key_uri:
                         if segment_key_uri not in key_cache:
@@ -761,16 +769,15 @@ class TVLineupServer:
                         init_response.raise_for_status()
                         last_init = segment_init
                         yield init_response.content
-                    seen.add(segment_url)
+                    seen.append(segment_url)
+                    last_data = time.monotonic()
                     yield data
                 except requests.RequestException as exc:
-                    log(DEBUG, 'HLS segment failed: {}'.format(exc))
+                    log(DEBUG, 'HLS segment failed: {}'.format(type(exc).__name__))
                 except (ValueError, TypeError) as exc:
                     log(DEBUG, 'HLS segment decode failed: {}'.format(exc))
 
             media_sequence = max(sequence, media_sequence)
-            if len(seen) > 200:
-                seen = set(list(seen)[-100:])
             time.sleep(0.2)
 
     def _remux_tvp_hls(self, video_url, audio_tracks, video_codec=None):
@@ -813,7 +820,7 @@ class TVLineupServer:
             threading.Thread(target=server.serve_forever, daemon=True).start()
             command = [
                 'ffmpeg', '-hide_banner', '-loglevel', 'error', '-copyts', '-start_at_zero',
-                '-user_agent', self.tvp.HEADERS['User-Agent'],
+                '-rw_timeout', '15000000', '-user_agent', self.tvp.HEADERS['User-Agent'],
                 '-referer', self.tvp.HEADERS['Referer'],
                 '-i', 'http://127.0.0.1:{}/master.m3u8'.format(server.server_port),
                 '-map', '0:v:0', '-map', '0:a?',
@@ -840,7 +847,8 @@ class TVLineupServer:
                         message = line.decode('utf-8', errors='replace').strip()
                         errors.append(re.sub(r'https?://\S+', '[URL]', message))
 
-                threading.Thread(target=read_errors, daemon=True).start()
+                reader = threading.Thread(target=read_errors, daemon=True)
+                reader.start()
                 while True:
                     data = process.stdout.read1(65536)
                     if not data:
@@ -856,6 +864,7 @@ class TVLineupServer:
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
+                    reader.join(timeout=1)
                     process.stderr.close()
                     if process.returncode:
                         log(DEBUG, 'TVP HLS remux exited with code {}: {}'.format(
@@ -943,10 +952,10 @@ class TVLineupServer:
                 log(DEBUG, 'FFmpeg remux exited with code {}'.format(process.returncode))
 
     def channel(self, channel_id):
-        if channel_id < 0 or channel_id >= len(self.channels):
+        channel = self._lineup.get(channel_id + 1)
+        if channel is None:
             abort(404)
 
-        channel = self.channels[channel_id]
         if channel.get('source') == 'tvp':
             if not shutil.which('ffmpeg'):
                 return Response('FFmpeg is required for TVP streams\n', status=503, mimetype='text/plain')
@@ -957,13 +966,9 @@ class TVLineupServer:
             except (requests.RequestException, ValueError, KeyError) as exc:
                 log(DEBUG, 'TVP playlist failed for {}: {}'.format(self._channel_name(channel), type(exc).__name__))
                 return Response('Channel playlist unavailable\n', status=502, mimetype='text/plain')
-            return Response(
-                stream_with_context(self._remux_tvp_hls(video_url, audio_tracks, video_codec)),
-                mimetype='video/mpeg',
-                headers={'Cache-Control': 'no-cache', 'Connection': 'close'},
-            )
+            return self._stream_response(self._remux_tvp_hls(video_url, audio_tracks, video_codec))
 
-        manifest, status, audio_tracks, _ = self.get_channel_playlist(channel_id)
+        manifest, status, audio_tracks, _ = self.get_channel_playlist(channel)
         if manifest is None:
             return Response('Channel playlist unavailable\n', status=status, mimetype='text/plain')
 
@@ -971,15 +976,34 @@ class TVLineupServer:
         if (fragmented_mp4 or audio_tracks) and not shutil.which('ffmpeg'):
             return Response('FFmpeg is required for this stream\n', status=503, mimetype='text/plain')
 
-        chunks = self._hls_segments(channel_id, manifest)
+        chunks = self._hls_segments(channel, manifest)
         if fragmented_mp4 or audio_tracks:
             chunks = self._remux_mp4(chunks, audio_tracks, fragmented_mp4)
 
-        return Response(
-            stream_with_context(chunks),
+        return self._stream_response(chunks)
+
+    @staticmethod
+    def _stream_response(chunks):
+        try:
+            first = next(chunks, None)
+        except OSError:
+            first = None
+        if not first:
+            if hasattr(chunks, 'close'):
+                chunks.close()
+            return Response('No stream data', status=502)
+
+        def output():
+            yield first
+            yield from chunks
+
+        response = Response(
+            output(),
             mimetype='video/mpeg',
             headers={
                 'Cache-Control': 'no-cache',
-                'Connection': 'close',
             },
         )
+        if hasattr(chunks, 'close'):
+            response.call_on_close(chunks.close)
+        return response

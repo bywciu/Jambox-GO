@@ -21,36 +21,30 @@ def main():
 
     tvp = TVP()
 
-    def build_channels():
-        helpers.export_channels(jambox, config.get('hls', True))
-        channels = helpers.load_json(helpers.channels_file)
-        tvp_channels = tvp.get_channels()
-        helpers.assign_tvp_channel_numbers(tvp_channels, channels)
-        channels.extend(tvp_channels)
-
-        def channel_sort_key(item):
-            index, channel = item
+    def build_channels(refresh=True):
+        if refresh or helpers.check_channels():
             try:
-                number = int(channel.get('number'))
-            except (AttributeError, TypeError, ValueError):
-                return (1, index)
-            return (0, number, index)
-
-        return [
-            channel
-            for _, channel in sorted(
-                enumerate(channels),
-                key=channel_sort_key,
-            )
-        ]
-
-    if helpers.check_channels():
-        channels = build_channels()
-    else:
+                helpers.export_channels(jambox, config.get('hls', True))
+            except Exception as exc:
+                if helpers.check_channels():
+                    raise
+                helpers.log(helpers.INFO, 'Using cached Jambox lineup: {}'.format(type(exc).__name__))
         channels = helpers.load_json(helpers.channels_file)
-        tvp_channels = tvp.get_channels()
+        tvp_cache = helpers.DATA_DIR / 'tvp_channels.json'
+        try:
+            tvp_channels = tvp.get_channels()
+            if not tvp_channels:
+                raise ValueError('Empty TVP lineup')
+            helpers.save_json(tvp_cache, tvp_channels)
+        except Exception as exc:
+            if not tvp_cache.exists():
+                raise
+            helpers.log(helpers.INFO, 'Using cached TVP lineup: {}'.format(type(exc).__name__))
+            tvp_channels = helpers.load_json(tvp_cache)
         helpers.assign_tvp_channel_numbers(tvp_channels, channels)
-        channels.extend(tvp_channels)
+        return channels + tvp_channels
+
+    channels = build_channels(refresh=False)
 
     refresh_hours = helpers.normalize_channel_refresh_hours(
         config.get('channel_refresh_hours', helpers.CONFIG['channel_refresh_hours'])
@@ -64,15 +58,15 @@ def main():
         public_host=config['host'],
         port=config['port'],
         tuners=config.get('tuners', 4),
-        threaded=config['threaded'],
+        threaded=config.get('threaded', True),
         cookie=helpers.load_json(helpers.files[2]),
-        debug=config['debug'],
+        debug=config.get('debug', False),
         epg_days=helpers.normalize_epg_days(
             config.get('epg_days', helpers.CONFIG['epg_days'])
         ),
         channel_refresh=build_channels,
         channel_refresh_hours=refresh_hours,
-    )
+    ).serve()
 
 
 if __name__ == '__main__':

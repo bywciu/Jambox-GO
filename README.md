@@ -4,7 +4,10 @@ Serwer HDHomeRun i proxy HLS łączące kanały Jambox GO oraz bezpłatne kanał
 
 ## Uruchomienie lokalne
 
+Wymagany jest Python 3.11+ oraz FFmpeg dostępny w PATH.
+
 ```bash
+python3 -m pip install -r requirements.txt
 python3 main.py
 ```
 
@@ -23,7 +26,7 @@ Przykładowe `data/config.json`:
 ```json
 {
     "host": "127.0.0.1",
-    "port": 8080,
+    "port": 9137,
     "debug": false,
     "quality": "high",
     "threaded": true,
@@ -38,13 +41,13 @@ Przykładowe `data/config.json`:
 - `port` — port HTTP proxy.
 - `debug` — włącza logowanie diagnostyczne.
 - `quality` — jakość strumienia.
-- `threaded` — obsługa żądań w trybie wielowątkowym.
+- `threaded` — Waitress używa co najmniej 8 wątków przy wartości true oraz 4 przy false.
 - `hls` — użycie strumieni HLS.
 - `tuners` — liczba tunerów zgłaszana klientom HDHomeRun/Plex.
 - `epg_days` — liczba dni EPG (od 1 do 7, domyślnie 7).
 - `channel_refresh_hours` — odstęp odświeżania listy kanałów w godzinach (od 1 do 168, domyślnie 24).
 
-Kanały TVP zaczynają się od numeru 1001 (TVP Info) i są dodawane do wspólnego EPG z kanałami Jambox. Numery TVP są zapisywane w `data/tvp_channel_numbers.json`, dzięki czemu nie zmieniają się przy zmianie kolejności katalogu TVP ani listy Jambox.
+Kanały TVP zaczynają się od numeru 1001 i są dodawane do wspólnego EPG z kanałami Jambox.
 
 ## Playlist i Plex / HDHomeRun
 
@@ -78,3 +81,11 @@ docker compose up -d --build
 ```
 
 Katalog `data` jest przechowywany poza kontenerem i zawiera konfigurację oraz dane potrzebne aplikacji.
+
+## Aktualizacja i diagnostyka
+
+Przed aktualizacją wykonaj kopię katalogu `data`. Pierwszy start przypisuje adresy tunerów według bieżącej kolejności kanałów. Odśwież listę w Plex i sprawdź zaplanowane nagrania. Zachowaj plik `data/tuner_ids.json` przy migracji. Wycofane adresy zwracają HTTP 404. Usunięcie pliku spowoduje ponowne przydzielenie adresów.
+
+Endpoint `/health` sprawdza dostępność serwera i listy kanałów. Przewodnik odświeża się co 10 minut w tle. Każdy dostawca ma własną kopię EPG na dysku. Przed pobraniem pierwszych danych `/xmltv.xml` zwraca HTTP 503. Po awarii dostawcy serwer wykorzystuje jego ostatnią dostępną ramówkę do czasu wygaśnięcia wpisów.
+
+Testy lokalne uruchom poleceniem `python -m unittest discover -s tests -v`.

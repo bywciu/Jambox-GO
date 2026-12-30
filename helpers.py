@@ -1,3 +1,5 @@
+import tempfile
+import os
 import datetime
 import json
 import time
@@ -24,7 +26,7 @@ CHANNEL_LOGO_URL = 'https://static.sgtsa.pl/channels/logos/{}.png'
 
 CONFIG = {
     'host': '127.0.0.1',
-    'port': 8080,
+    'port': 9137,
     'debug': False,
     'quality': 'high',
     'threaded': True,
@@ -71,22 +73,6 @@ def assign_tvp_channel_numbers(tvp_channels, jambox_channels):
             continue
 
     BASE_TVP_NUMBER = 1001
-    current_ids = [str(channel.get('provider_id')) for channel in tvp_channels]
-    current_numbers = []
-    for channel_id in current_ids:
-        try:
-            current_numbers.append(int(stored.get(channel_id)))
-        except (TypeError, ValueError):
-            current_numbers.append(None)
-
-    valid_existing_map = (
-        all(number is not None and number >= BASE_TVP_NUMBER for number in current_numbers)
-        and len(set(current_numbers)) == len(current_numbers)
-        and not any(number in used for number in current_numbers)
-    )
-    if not valid_existing_map:
-        stored = {}
-
     mapped_numbers = set()
     for value in stored.values():
         try:
@@ -104,7 +90,7 @@ def assign_tvp_channel_numbers(tvp_channels, jambox_channels):
             number = int(stored.get(channel_id))
         except (TypeError, ValueError):
             number = None
-        if number is None or number in used or number in assigned:
+        if number is None or number < BASE_TVP_NUMBER or number in used or number in assigned:
             number = BASE_TVP_NUMBER + offset if not mapped_numbers else next_number
             while number in used or number in assigned:
                 number += 1
@@ -134,9 +120,13 @@ def save_json(file_path, value):
     file_path = Path(file_path)
     file_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with open(file_path, 'w', encoding='utf-8') as file:
-        json.dump(value, file, indent=4, ensure_ascii=False)
-        file.write('\n')
+    temp = tempfile.NamedTemporaryFile(dir=file_path.parent, mode='w', encoding='utf-8', delete=False)
+    try:
+        with temp:
+            json.dump(value, temp, ensure_ascii=False)
+        os.replace(temp.name, file_path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
 
 def check_files():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -188,7 +178,11 @@ def export_channels(api, hls):
     channels_by_sgtid = {}
     channel_not_found = []
     channel_not_entitled = 0
-    asset = api.get_asset().json()
+    response = api.get_asset()
+    response.raise_for_status()
+    asset = response.json()
+    if not isinstance(asset, list):
+        raise ValueError('Invalid Jambox lineup')
 
     for counter, channel in enumerate(asset, start=1):
         try:
@@ -239,12 +233,12 @@ def export_channels(api, hls):
                 channels_by_sgtid[sgtid] = exported_channel
             log(
                 INFO,
-                const.CHANNEL_FOUND.format(name, live),
+                'Channel found: {}'.format(name),
             )
         except (KeyError, TypeError, ValueError, AttributeError, requests.RequestException) as exc:
             channel_not_found.append(channel.get('name', '<unknown>'))
             log(DEBUG, 'Channel lookup failed for {}: {}'.format(
-                channel.get('name', '<unknown>'), exc
+                channel.get('name', '<unknown>'), type(exc).__name__
             ))
 
     for channel in channel_not_found:
@@ -258,6 +252,8 @@ def export_channels(api, hls):
         len(channel_not_found),
     ))
 
+    if not channel_list:
+        raise ValueError('Empty Jambox lineup')
     save_json(channels_file, channel_list)
 
 def check_channels():

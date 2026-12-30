@@ -99,7 +99,12 @@ class API:
             helpers.DEBUG,
             'Token status: {}'.format(response.status_code),
         )
-        return response.content
+        response.raise_for_status()
+        payload = response.json()
+        token = payload.get('token') if isinstance(payload, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            raise ValueError('Invalid Jambox token response')
+        return token
 
     def set_channel(self, endpoint_id):
         endpoint = 'v1/ott/dash/{}'.format(endpoint_id)
